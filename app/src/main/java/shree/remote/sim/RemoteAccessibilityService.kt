@@ -1,11 +1,7 @@
-// Important instructions:
-// - Show the glossy remote overlay ONLY when enabled AND the selected target app is in the foreground.
-// - Provide a persistent notification with an instant ON/OFF toggle action in the system notification shade.
-// - Execute spatial focus moves, click (OK), long-click (Menu), and Back actions on the target app window.
-
 package shree.remote.sim
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -14,13 +10,22 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Path
 import android.graphics.Rect
+import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.KeyEvent
 import android.view.View
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 class RemoteAccessibilityService : AccessibilityService() {
 
@@ -32,12 +37,23 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     private lateinit var prefs: RemotePrefs
     private lateinit var overlay: GlossyRemoteOverlay
+    private lateinit var focusRing: FocusHighlightOverlay
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     private var currentForegroundPkg: String = ""
+    private var lastFocusedNode: AccessibilityNodeInfo? = null
+    private val lastFocusedRect = Rect()
 
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == ACTION_TOGGLE_FROM_NOTIF) {
-                prefs.isSimulatorEnabled = !prefs.isSimulatorEnabled
+            when (intent?.action) {
+                ACTION_TOGGLE_FROM_NOTIF -> {
+                    prefs.isSimulatorEnabled = !prefs.isSimulatorEnabled
+                }
+                RemotePrefs.ACTION_OPACITY_CHANGED -> {
+                    overlay.updateOpacity(prefs.overlayOpacity)
+                    return
+                }
             }
             updateNotification()
             evaluateOverlayVisibility(forceRebuild = true)
@@ -47,18 +63,28 @@ class RemoteAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         prefs = RemotePrefs(this)
+        focusRing = FocusHighlightOverlay(this)
         overlay = GlossyRemoteOverlay(
             ctx = this,
             prefs = prefs,
             onAction = ::performRemoteAction,
             onToggleMode = {
-                prefs.overlayMode = if (prefs.overlayMode == RemotePrefs.MODE_DPAD) RemotePrefs.MODE_GESTURE else RemotePrefs.MODE_DPAD
+                prefs.overlayMode = if (prefs.overlayMode == RemotePrefs.MODE_DPAD) {
+                    RemotePrefs.MODE_GESTURE
+                } else {
+                    RemotePrefs.MODE_DPAD
+                }
             },
-            onHideOverlay = { prefs.isSimulatorEnabled = false }
+            onToggleCollapse = {
+                prefs.overlayCollapsed = !prefs.overlayCollapsed
+            },
+            onHideOverlay = { prefs.isSimulatorEnabled = false },
+            isHardwareKeyEngineActive = { RemoteInputMethodService.isInjectorBound() }
         )
 
         val filter = IntentFilter().apply {
             addAction(RemotePrefs.ACTION_STATE_CHANGED)
+            addAction(RemotePrefs.ACTION_OPACITY_CHANGED)
             addAction(ACTION_TOGGLE_FROM_NOTIF)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -67,42 +93,90 @@ class RemoteAccessibilityService : AccessibilityService() {
             registerReceiver(stateReceiver, filter)
         }
 
+        currentForegroundPkg = resolveForegroundAppPackage()
         updateNotification()
         evaluateOverlayVisibility(forceRebuild = true)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString() ?: return
+        if (event == null) return
+        val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName || pkg == "com.android.systemui") return
-        if (pkg != currentForegroundPkg) {
-            currentForegroundPkg = pkg
-            evaluateOverlayVisibility(forceRebuild = false)
+
+        // Only update foreground package on window transitions or when resolved from active app windows,
+        // so background notifications or IME popups do not hide the remote overlay.
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val resolved = resolveForegroundAppPackage().ifEmpty { pkg }
+            if (resolved != currentForegroundPkg) {
+                currentForegroundPkg = resolved
+                lastFocusedNode = null
+                lastFocusedRect.setEmpty()
+                focusRing.clear()
+                evaluateOverlayVisibility(forceRebuild = false)
+            } else {
+                overlay.refreshEngineBadge()
+            }
         }
     }
 
     override fun onInterrupt() {
         overlay.hide()
+        focusRing.clear()
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        try { unregisterReceiver(stateReceiver) } catch (_: Exception) {}
+        try {
+            unregisterReceiver(stateReceiver)
+        } catch (_: Exception) {
+        }
         overlay.hide()
+        focusRing.clear()
+    }
+
+    private fun resolveForegroundAppPackage(): String {
+        val winList = try {
+            windows
+        } catch (_: Exception) {
+            null
+        }
+        if (!winList.isNullOrEmpty()) {
+            val focusedAppWin = winList.firstOrNull {
+                it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    it.isFocused &&
+                    it.root?.packageName?.toString() != packageName
+            } ?: winList.firstOrNull {
+                it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    it.root?.packageName?.toString() != packageName
+            }
+            val pkg = focusedAppWin?.root?.packageName?.toString()
+            if (!pkg.isNullOrEmpty()) return pkg
+        }
+        val activePkg = rootInActiveWindow?.packageName?.toString() ?: ""
+        return if (activePkg == packageName || activePkg == "com.android.systemui") "" else activePkg
     }
 
     private fun evaluateOverlayVisibility(forceRebuild: Boolean) {
         if (!Settings.canDrawOverlays(this)) {
             overlay.hide()
+            focusRing.clear()
             return
         }
-        val activePkg = currentForegroundPkg.ifEmpty { rootInActiveWindow?.packageName?.toString() ?: "" }
-        val shouldShow = prefs.isSimulatorEnabled && activePkg == prefs.targetPackage
+        val activePkg = currentForegroundPkg.ifEmpty { resolveForegroundAppPackage() }
+        val matchesTarget = prefs.isGlobalTarget() || activePkg == prefs.targetPackage
+        val shouldShow = prefs.isSimulatorEnabled && matchesTarget
         if (shouldShow) {
-            if (forceRebuild || !overlay.isShowing()) overlay.show()
+            if (forceRebuild || !overlay.isShowing()) {
+                overlay.show()
+            } else {
+                overlay.refreshEngineBadge()
+            }
         } else {
             overlay.hide()
+            focusRing.clear()
         }
     }
+
     private fun updateNotification() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -119,6 +193,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         )
 
         val enabled = prefs.isSimulatorEnabled
+        val targetLabel = if (prefs.isGlobalTarget()) "All Apps" else prefs.targetPackage
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -129,7 +204,7 @@ class RemoteAccessibilityService : AccessibilityService() {
         val notif = builder
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle(if (enabled) "TV Remote Simulator: ACTIVE" else "TV Remote Simulator: PAUSED")
-            .setContentText("Target: ${prefs.targetPackage} • Tap action to toggle")
+            .setContentText("Target: $targetLabel • Tap action to toggle")
             .setContentIntent(openAppPi)
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, if (enabled) "Turn OFF" else "Turn ON", togglePi).build())
@@ -138,54 +213,186 @@ class RemoteAccessibilityService : AccessibilityService() {
         nm.notify(NOTIF_ID, notif)
     }
 
-       // Dispatches authentic D-Pad key broadcasts to target TV apps and falls back to Accessibility focus for system apps.
     private fun performRemoteAction(action: GlossyRemoteOverlay.RemoteAction) {
-        if (action == GlossyRemoteOverlay.RemoteAction.BACK) {
-            performGlobalAction(GLOBAL_ACTION_BACK)
-            return
+        when (action) {
+            GlossyRemoteOverlay.RemoteAction.BACK -> {
+                focusRing.clear()
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                return
+            }
+            GlossyRemoteOverlay.RemoteAction.HOME -> {
+                focusRing.clear()
+                performGlobalAction(GLOBAL_ACTION_HOME)
+                return
+            }
+            GlossyRemoteOverlay.RemoteAction.PLAY_PAUSE -> {
+                if (!RemoteInputMethodService.injectKeyEvent(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)) {
+                    dispatchMediaPlayPause()
+                }
+                return
+            }
+            else -> {}
         }
 
-        val targetPkg = prefs.targetPackage
-        if (targetPkg.isNotEmpty()) {
+        // Broadcast optional custom key intent when locked to a specific app package
+        if (!prefs.isGlobalTarget()) {
             val keyIntent = Intent("shree.remote.sim.ACTION_REMOTE_KEY").apply {
-                setPackage(targetPkg)
+                setPackage(prefs.targetPackage)
                 putExtra("remote_action", action.name)
             }
             sendBroadcast(keyIntent)
         }
 
-        val root = rootInActiveWindow ?: return
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?: root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+        // Engine 1: Real hardware KeyEvent injection via TV Remote IME (exits touch mode!)
+        val keyCode = when (action) {
+            GlossyRemoteOverlay.RemoteAction.UP -> KeyEvent.KEYCODE_DPAD_UP
+            GlossyRemoteOverlay.RemoteAction.DOWN -> KeyEvent.KEYCODE_DPAD_DOWN
+            GlossyRemoteOverlay.RemoteAction.LEFT -> KeyEvent.KEYCODE_DPAD_LEFT
+            GlossyRemoteOverlay.RemoteAction.RIGHT -> KeyEvent.KEYCODE_DPAD_RIGHT
+            GlossyRemoteOverlay.RemoteAction.OK -> KeyEvent.KEYCODE_DPAD_CENTER
+            GlossyRemoteOverlay.RemoteAction.LONG_OK -> KeyEvent.KEYCODE_DPAD_CENTER
+            GlossyRemoteOverlay.RemoteAction.MENU -> KeyEvent.KEYCODE_MENU
+            else -> 0
+        }
+
+        if (keyCode != 0 && RemoteInputMethodService.injectKeyEvent(
+                keyCode,
+                longPress = (action == GlossyRemoteOverlay.RemoteAction.LONG_OK)
+            )
+        ) {
+            focusRing.clear()
+            overlay.refreshEngineBadge()
+            return
+        }
+
+        // Engine 2: Accessibility spatial focus + auto-scroll + visual ring + gesture tap fallback
+        overlay.refreshEngineBadge()
+        val root = findTargetRootNode() ?: return
+        val focused = findCurrentFocusedNode(root)
 
         when (action) {
             GlossyRemoteOverlay.RemoteAction.OK -> {
-                focused?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                clickOrTapNode(focused)
             }
-            GlossyRemoteOverlay.RemoteAction.LONG_OK -> {
-                focused?.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
+            GlossyRemoteOverlay.RemoteAction.LONG_OK,
+            GlossyRemoteOverlay.RemoteAction.MENU -> {
+                longClickOrTapNode(focused)
             }
-            GlossyRemoteOverlay.RemoteAction.LEFT -> moveSpatialFocus(root, focused, View.FOCUS_LEFT)
-            GlossyRemoteOverlay.RemoteAction.RIGHT -> moveSpatialFocus(root, focused, View.FOCUS_RIGHT)
-            GlossyRemoteOverlay.RemoteAction.UP -> moveSpatialFocus(root, focused, View.FOCUS_UP)
-            GlossyRemoteOverlay.RemoteAction.DOWN -> moveSpatialFocus(root, focused, View.FOCUS_DOWN)
+            GlossyRemoteOverlay.RemoteAction.LEFT -> moveSpatialFocus(root, focused, View.FOCUS_LEFT, allowScrollRetry = true)
+            GlossyRemoteOverlay.RemoteAction.RIGHT -> moveSpatialFocus(root, focused, View.FOCUS_RIGHT, allowScrollRetry = true)
+            GlossyRemoteOverlay.RemoteAction.UP -> moveSpatialFocus(root, focused, View.FOCUS_UP, allowScrollRetry = true)
+            GlossyRemoteOverlay.RemoteAction.DOWN -> moveSpatialFocus(root, focused, View.FOCUS_DOWN, allowScrollRetry = true)
             else -> {}
         }
     }
 
-    // Finds the nearest focusable node in the requested direction and applies both input and accessibility focus.
-    private fun moveSpatialFocus(root: AccessibilityNodeInfo, current: AccessibilityNodeInfo?, direction: Int) {
-        val candidates = ArrayList<AccessibilityNodeInfo>()
-        collectFocusableNodes(root, candidates)
+    private fun dispatchMediaPlayPause() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val now = SystemClock.uptimeMillis()
+        am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0))
+        am.dispatchMediaKeyEvent(KeyEvent(now, now + 20, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0))
+    }
+
+    private fun findTargetRootNode(): AccessibilityNodeInfo? {
+        val active = rootInActiveWindow
+        if (active != null && active.packageName?.toString() != packageName) {
+            return active
+        }
+        val winList = try {
+            windows
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        return winList.firstOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                it.isFocused &&
+                it.root?.packageName?.toString() != packageName
+        }?.root ?: winList.firstOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                it.root?.packageName?.toString() != packageName
+        }?.root
+    }
+
+    private fun findCurrentFocusedNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let {
+            if (it.isVisibleToUser) return it
+        }
+        lastFocusedNode?.let { prev ->
+            if (prev.refresh() && prev.isVisibleToUser) {
+                return prev
+            }
+        }
+        return root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)?.takeIf { it.isVisibleToUser }
+    }
+
+    private fun clickOrTapNode(node: AccessibilityNodeInfo?) {
+        if (node == null) return
+        var cur: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (cur != null && depth < 3) {
+            if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return
+            }
+            cur = cur.parent
+            depth++
+        }
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        val targetRect = if (!rect.isEmpty) rect else lastFocusedRect
+        if (!targetRect.isEmpty) {
+            performGestureTap(targetRect.centerX().toFloat(), targetRect.centerY().toFloat(), longPress = false)
+        }
+    }
+
+    private fun longClickOrTapNode(node: AccessibilityNodeInfo?) {
+        if (node == null) return
+        var cur: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (cur != null && depth < 3) {
+            if (cur.isLongClickable && cur.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
+                return
+            }
+            cur = cur.parent
+            depth++
+        }
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        val targetRect = if (!rect.isEmpty) rect else lastFocusedRect
+        if (!targetRect.isEmpty) {
+            performGestureTap(targetRect.centerX().toFloat(), targetRect.centerY().toFloat(), longPress = true)
+        }
+    }
+
+    private fun performGestureTap(x: Float, y: Float, longPress: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        val path = Path().apply { moveTo(x, y) }
+        val duration = if (longPress) 550L else 45L
+        val stroke = GestureDescription.StrokeDescription(path, 0L, duration)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        dispatchGesture(gesture, null, null)
+    }
+
+    private fun moveSpatialFocus(
+        root: AccessibilityNodeInfo,
+        current: AccessibilityNodeInfo?,
+        direction: Int,
+        allowScrollRetry: Boolean
+    ) {
+        val candidates = collectInteractiveNodes(root)
         if (candidates.isEmpty()) return
 
         if (current == null) {
-            focusNode(candidates.first())
+            val initial = findInitialNode(candidates)
+            if (initial != null) focusNode(initial)
             return
         }
 
         val curRect = Rect()
         current.getBoundsInScreen(curRect)
+        if (curRect.isEmpty && !lastFocusedRect.isEmpty) {
+            curRect.set(lastFocusedRect)
+        }
         val curCx = curRect.centerX()
         val curCy = curRect.centerY()
 
@@ -197,6 +404,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             if (node == current) continue
             node.getBoundsInScreen(candRect)
             if (candRect.isEmpty) continue
+            if (candRect == curRect) continue
 
             val cx = candRect.centerX()
             val cy = candRect.centerY()
@@ -204,36 +412,146 @@ class RemoteAccessibilityService : AccessibilityService() {
             val dy = cy - curCy
 
             val validDirection = when (direction) {
-                View.FOCUS_LEFT -> dx < -8
-                View.FOCUS_RIGHT -> dx > 8
-                View.FOCUS_UP -> dy < -8
-                View.FOCUS_DOWN -> dy > 8
+                View.FOCUS_LEFT -> dx < -6
+                View.FOCUS_RIGHT -> dx > 6
+                View.FOCUS_UP -> dy < -6
+                View.FOCUS_DOWN -> dy > 6
                 else -> false
             }
             if (!validDirection) continue
 
-            val primaryDist = if (direction == View.FOCUS_LEFT || direction == View.FOCUS_RIGHT) abs(dx) else abs(dy)
-            val crossDist = if (direction == View.FOCUS_LEFT || direction == View.FOCUS_RIGHT) abs(dy) else abs(dx)
-            val score = primaryDist + (crossDist * 2.4f)
+            val primaryDist: Float
+            val crossDist: Float
+            val aligned: Boolean
+            if (direction == View.FOCUS_LEFT || direction == View.FOCUS_RIGHT) {
+                primaryDist = abs(dx).toFloat()
+                crossDist = abs(dy).toFloat()
+                val overlap = min(curRect.bottom, candRect.bottom) - max(curRect.top, candRect.top)
+                aligned = overlap > 0
+            } else {
+                primaryDist = abs(dy).toFloat()
+                crossDist = abs(dx).toFloat()
+                val overlap = min(curRect.right, candRect.right) - max(curRect.left, candRect.left)
+                aligned = overlap > 0
+            }
+
+            // Strongly prefer aligned elements in the same row/column before jumping across lanes.
+            val crossWeight = if (aligned) 1.2f else 3.2f
+            val alignPenalty = if (aligned) 0f else 180f
+            val score = primaryDist + (crossDist * crossWeight) + alignPenalty
             if (score < bestScore) {
                 bestScore = score
                 bestNode = node
             }
         }
 
-        bestNode?.let { focusNode(it) }
+        if (bestNode != null) {
+            focusNode(bestNode)
+        } else if (allowScrollRetry) {
+            val scrolled = tryScrollContainer(root, current, direction)
+            if (scrolled) {
+                mainHandler.postDelayed({
+                    val freshRoot = findTargetRootNode() ?: return@postDelayed
+                    val freshCur = findCurrentFocusedNode(freshRoot)
+                    moveSpatialFocus(freshRoot, freshCur, direction, allowScrollRetry = false)
+                }, 200L)
+            }
+        }
+    }
+
+    private fun tryScrollContainer(
+        root: AccessibilityNodeInfo,
+        current: AccessibilityNodeInfo,
+        direction: Int
+    ): Boolean {
+        val scrollAction = when (direction) {
+            View.FOCUS_DOWN, View.FOCUS_RIGHT -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            View.FOCUS_UP, View.FOCUS_LEFT -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            else -> return false
+        }
+        var ancestor: AccessibilityNodeInfo? = current.parent
+        while (ancestor != null) {
+            if (ancestor.isScrollable && ancestor.performAction(scrollAction)) {
+                return true
+            }
+            ancestor = ancestor.parent
+        }
+        val scrollable = findFirstScrollable(root)
+        return scrollable != null && scrollable.performAction(scrollAction)
+    }
+
+    private fun findFirstScrollable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null || !node.isVisibleToUser) return null
+        if (node.isScrollable && node.isEnabled) return node
+        for (i in 0 until node.childCount) {
+            findFirstScrollable(node.getChild(i))?.let { return it }
+        }
+        return null
+    }
+
+    private fun findInitialNode(candidates: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? {
+        if (!lastFocusedRect.isEmpty) {
+            val r = Rect()
+            val nearest = candidates.minByOrNull { node ->
+                node.getBoundsInScreen(r)
+                abs(r.centerX() - lastFocusedRect.centerX()) + abs(r.centerY() - lastFocusedRect.centerY())
+            }
+            if (nearest != null) return nearest
+        }
+        val r = Rect()
+        return candidates.minByOrNull { node ->
+            node.getBoundsInScreen(r)
+            (r.top * 2) + r.left
+        }
     }
 
     private fun focusNode(node: AccessibilityNodeInfo) {
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
         node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         node.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)
+        lastFocusedNode = node
+        if (!bounds.isEmpty) {
+            lastFocusedRect.set(bounds)
+            if (prefs.showFocusRing) {
+                focusRing.showBounds(bounds)
+            } else {
+                focusRing.clear()
+            }
+        }
     }
 
-    private fun collectFocusableNodes(node: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>) {
+    private fun collectInteractiveNodes(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
+        val raw = ArrayList<Pair<AccessibilityNodeInfo, Rect>>()
+        traverseInteractive(root, raw)
+        if (raw.isEmpty()) return emptyList()
+
+        // Deduplicate nodes with identical bounds (keep the first actionable node per rect)
+        val result = ArrayList<AccessibilityNodeInfo>(raw.size)
+        val seenBounds = HashSet<String>()
+        for ((node, rect) in raw) {
+            val key = "${rect.left}:${rect.top}:${rect.right}:${rect.bottom}"
+            if (seenBounds.add(key)) {
+                result.add(node)
+            }
+        }
+        return result
+    }
+
+    private fun traverseInteractive(
+        node: AccessibilityNodeInfo?,
+        out: MutableList<Pair<AccessibilityNodeInfo, Rect>>
+    ) {
         if (node == null || !node.isVisibleToUser) return
-        if (node.isFocusable && node.isEnabled) out.add(node)
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (!rect.isEmpty && rect.width() > 4 && rect.height() > 4) {
+            if ((node.isFocusable || node.isClickable) && node.isEnabled) {
+                out.add(node to rect)
+            }
+        }
         for (i in 0 until node.childCount) {
-            collectFocusableNodes(node.getChild(i), out)
+            traverseInteractive(node.getChild(i), out)
         }
     }
 }

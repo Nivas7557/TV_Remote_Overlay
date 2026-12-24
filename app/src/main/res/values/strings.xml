@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">TV Remote Simulator</string>
-    <string name="service_desc">Glossy D-Pad and Gesture Trackpad Simulator for testing TV apps</string>
+    <string name="service_desc">Glossy D-Pad, Hardware Key Injector, and Gesture Trackpad Simulator for testing Android TV apps</string>
+    <string name="ime_label">TV Remote Key Injector</string>
 </resources>
