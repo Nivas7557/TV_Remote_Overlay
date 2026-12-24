@@ -5,7 +5,7 @@
 name: TV Remote Simulator APK
 
 on:
-push:
+  push:
     branches: [ main, master ]
   workflow_dispatch:
 
@@ -33,19 +33,31 @@ jobs:
           PRIVATE_REPO: 'Nivas7557/My_Generated_Apks'
           PRIVATE_BRANCH: 'main'
         run: |
+          if [ -z "$PAT_TOKEN" ]; then
+            echo "::error::Secret TESTER_REPO_TOKEN is empty! Add a GitHub PAT with repo/contents write access in Repository Settings -> Secrets -> Actions."
+            exit 1
+          fi
           mkdir -p ~/.android
           HOST="github.com"
           REPO_URL="https://x-access-token:${PAT_TOKEN}@${HOST}/${PRIVATE_REPO}.git"
 
+          LS_OUT=$(git ls-remote "$REPO_URL" 2>&1) || {
+            echo "::error::Git authentication failed for ${PRIVATE_REPO}. Check that TESTER_REPO_TOKEN is valid and has write access to ${PRIVATE_REPO}."
+            exit 1
+          }
+
           if git clone --depth 1 --branch "$PRIVATE_BRANCH" "$REPO_URL" private_apk_repo 2>/dev/null; then
             echo "Cloned existing private storage repo."
-          else
+          elif [ -z "$LS_OUT" ]; then
             mkdir -p private_apk_repo
             cd private_apk_repo
             git init
             git remote add origin "$REPO_URL"
             git checkout -b "$PRIVATE_BRANCH"
             cd ..
+          else
+            echo "::error::Branch ${PRIVATE_BRANCH} not found in ${PRIVATE_REPO} and repo is non-empty."
+            exit 1
           fi
 
           if [ -s private_apk_repo/_signing/tv_remote_sim_debug.keystore ]; then
