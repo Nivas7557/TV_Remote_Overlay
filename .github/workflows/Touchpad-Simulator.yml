@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - name: Set up Java
         uses: actions/setup-java@v5
@@ -33,16 +35,28 @@ jobs:
           PRIVATE_REPO: 'Nivas7557/My_Generated_Apks'
           PRIVATE_BRANCH: 'main'
         run: |
-          if [ -z "$PAT_TOKEN" ]; then
-            echo "::error::Secret TESTER_REPO_TOKEN is empty! Add a GitHub PAT with repo/contents write access in Repository Settings -> Secrets -> Actions."
+          CLEAN_TOKEN=$(printf '%s' "$PAT_TOKEN" | tr -d '[:space:]')
+          if [ -z "$CLEAN_TOKEN" ]; then
+            echo "::error::Secret TESTER_REPO_TOKEN is empty! Add it in Repo Settings -> Secrets and variables -> Actions."
             exit 1
           fi
+          echo "::add-mask::$CLEAN_TOKEN"
+
+          API_CODE=$(curl -s -o /tmp/repo_check.json -w "%{http_code}" \
+            -H "Authorization: Bearer ${CLEAN_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${PRIVATE_REPO}")
+          if [ "$API_CODE" != "200" ]; then
+            echo "::error::GitHub API returned HTTP ${API_CODE} for ${PRIVATE_REPO}: $(cat /tmp/repo_check.json)"
+            exit 1
+          fi
+
           mkdir -p ~/.android
           HOST="github.com"
-          REPO_URL="https://x-access-token:${PAT_TOKEN}@${HOST}/${PRIVATE_REPO}.git"
+          REPO_URL="https://oauth2:${CLEAN_TOKEN}@${HOST}/${PRIVATE_REPO}.git"
 
           LS_OUT=$(git ls-remote "$REPO_URL" 2>&1) || {
-            echo "::error::Git authentication failed for ${PRIVATE_REPO}. Check that TESTER_REPO_TOKEN is valid and has write access to ${PRIVATE_REPO}."
+            echo "::error::git ls-remote failed: $LS_OUT"
             exit 1
           }
 
@@ -140,6 +154,8 @@ jobs:
           git checkout --orphan temp_clean_branch
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.${HOST}"
+          CLEAN_TOKEN=$(printf '%s' "$PAT_TOKEN" | tr -d '[:space:]')
+          git remote set-url origin "https://oauth2:${CLEAN_TOKEN}@${HOST}/${PRIVATE_REPO}.git"
           git add -A
           git commit -m "Update ${TARGET_FOLDER}: TV_Remote_Sim_new_${DT}.apk"
           git push -f origin temp_clean_branch:"$PRIVATE_BRANCH"
