@@ -1,21 +1,17 @@
 package shree.remote.sim
 
-import android.Manifest
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
+import java.io.BufferedReader
 import java.io.BufferedWriter
+import java.io.InputStream
+import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.UUID
 import java.util.concurrent.Executors
 
 object RemoteTransportManager {
@@ -26,9 +22,8 @@ object RemoteTransportManager {
     const val EXTRA_LONG_PRESS = "long_press"
     const val EXTRA_TEXT_CHAR = "text_char"
 
-    val BT_REMOTE_UUID: UUID = UUID.fromString("8a4f2d10-5b3c-4e8a-9c12-707952656d6f")
-
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val readPool = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
@@ -36,16 +31,28 @@ object RemoteTransportManager {
         private set
 
     @Volatile
-    var btStatus: String = "Disconnected"
+    var connectedTvName: String = ""
+        private set
+
+    @Volatile
+    var connectedTvPackage: String = ""
+        private set
+
+    @Volatile
+    var remoteTextFieldFocused: Boolean = false
         private set
 
     private var wifiSocket: Socket? = null
     private var wifiWriter: BufferedWriter? = null
 
-    private var btSocket: BluetoothSocket? = null
-    private var btWriter: BufferedWriter? = null
-
     private val statusListeners = LinkedHashSet<() -> Unit>()
+    private val textFocusListeners = LinkedHashSet<(Boolean) -> Unit>()
+
+    init {
+        BluetoothHidController.setStatusCallback {
+            notifyStatusChanged()
+        }
+    }
 
     fun addStatusListener(listener: () -> Unit) {
         statusListeners.add(listener)
@@ -55,26 +62,122 @@ object RemoteTransportManager {
         statusListeners.remove(listener)
     }
 
+    fun addTextFocusListener(listener: (Boolean) -> Unit) {
+        textFocusListeners.add(listener)
+    }
+
+    fun removeTextFocusListener(listener: (Boolean) -> Unit) {
+        textFocusListeners.remove(listener)
+    }
+
     private fun notifyStatusChanged() {
         mainHandler.post {
             statusListeners.toList().forEach { it() }
         }
     }
 
-    fun isWifiConnected(): Boolean = wifiSocket?.isConnected == true && wifiSocket?.isClosed == false
-
-    fun isBtConnected(): Boolean = btSocket?.isConnected == true
-
-    fun resolveBluetoothUuid(codeOrUuid: String): UUID {
-        val trimmed = codeOrUuid.trim()
-        if (trimmed.isEmpty()) return BT_REMOTE_UUID
-        return try {
-            UUID.fromString(trimmed)
-        } catch (_: IllegalArgumentException) {
-            UUID.nameUUIDFromBytes("TVREMOTE-$trimmed".toByteArray(Charsets.UTF_8))
+    private fun notifyTextFocus(focused: Boolean) {
+        remoteTextFieldFocused = focused
+        mainHandler.post {
+            textFocusListeners.toList().forEach { it(focused) }
         }
     }
 
+    fun isWifiConnected(): Boolean = wifiSocket?.isConnected == true && wifiSocket?.isClosed == false
+
+    fun isHidConnected(): Boolean = BluetoothHidController.isConnected()
+
+    fun isExternalConnected(engineMode: String): Boolean = when (engineMode) {
+        RemotePrefs.ENGINE_WIFI -> isWifiConnected()
+        RemotePrefs.ENGINE_UNIVERSAL_HID -> isHidConnected()
+        else -> false
+    }
+
+    fun disconnectActive(engineMode: String) {
+        when (engineMode) {
+            RemotePrefs.ENGINE_WIFI -> disconnectWifi()
+            RemotePrefs.ENGINE_UNIVERSAL_HID -> BluetoothHidController.disconnect()
+        }
+    }
+
+    data class ConnectionSummary(
+        val isActive: Boolean,
+        val shortPill: String,
+        val fullBanner: String
+    )
+
+    fun getConnectionSummary(ctx: Context, prefs: RemotePrefs): ConnectionSummary {
+        return when (prefs.engineMode) {
+            RemotePrefs.ENGINE_UNIVERSAL_HID -> {
+                if (isHidConnected()) {
+                    val label = BluetoothHidController.connectedTvName.ifBlank {
+                        prefs.hidDeviceName.ifBlank { "Universal TV" }
+                    }
+                    ConnectionSummary(true, label, "Connected: $label • Universal BT HID")
+                } else {
+                    val target = prefs.hidDeviceName.ifBlank { "No TV paired" }
+                    ConnectionSummary(false, "TV: Off", "Universal TV ($target): ${BluetoothHidController.status}")
+                }
+            }
+            RemotePrefs.ENGINE_WIFI -> {
+                if (isWifiConnected()) {
+                    val label = connectedTvName.ifBlank { prefs.wifiHost }
+                    ConnectionSummary(true, label, "Connected: $label (${prefs.wifiHost}:${prefs.wifiPort}) • Wi-Fi")
+                } else {
+                    val target = if (prefs.wifiHost.isNotBlank()) "${prefs.wifiHost}:${prefs.wifiPort}" else "No TV IP"
+                    ConnectionSummary(false, "Wi-Fi: Off", "Wi-Fi TV: $wifiStatus ($target)")
+                }
+            }
+            else -> {
+                val targetName = if (prefs.isGlobalTarget()) {
+                    "All Apps"
+                } else {
+                    try {
+                        ctx.packageManager.getApplicationLabel(
+                            ctx.packageManager.getApplicationInfo(prefs.targetPackage, 0)
+                        ).toString()
+                    } catch (_: Exception) {
+                        prefs.targetPackage
+                    }
+                }
+                ConnectionSummary(true, targetName, "Mobile Test • Target: $targetName")
+            }
+        }
+    }
+
+    // --- Mode 1: Mobile Test (Local Broadcast) ---
+    fun sendBroadcastCommand(
+        ctx: Context,
+        targetPkg: String,
+        keyCode: Int,
+        actionName: String,
+        longPress: Boolean = false,
+        textChar: String? = null
+    ) {
+        val intent = Intent(ACTION_REMOTE_KEY).apply {
+            if (targetPkg.isNotBlank() && targetPkg != RemotePrefs.TARGET_ALL) {
+                setPackage(targetPkg)
+            }
+            putExtra(EXTRA_KEY_CODE, keyCode)
+            putExtra(EXTRA_ACTION_NAME, actionName)
+            putExtra(EXTRA_LONG_PRESS, longPress)
+            if (textChar != null) {
+                putExtra(EXTRA_TEXT_CHAR, textChar)
+            }
+        }
+        ctx.sendBroadcast(intent)
+    }
+
+    // --- Mode 2: Universal TV (Bluetooth HID) ---
+    fun sendUniversalHidKey(keyCode: Int, longPress: Boolean = false) {
+        BluetoothHidController.sendKeyEvent(keyCode, longPress)
+    }
+
+    fun sendUniversalHidText(ch: String) {
+        BluetoothHidController.sendTextChar(ch)
+    }
+
+    // --- Mode 3: Wi-Fi TV (Manual IP:Port:PIN + Two-Way Focus Sync) ---
     fun connectWifi(host: String, port: Int, pairCode: String = "") {
         if (host.isBlank()) {
             wifiStatus = "Enter TV IP address"
@@ -97,6 +200,7 @@ object RemoteTransportManager {
                 wifiSocket = sock
                 wifiWriter = writer
                 wifiStatus = "Connected ($host:$port)"
+                startWifiReadLoop(sock.getInputStream())
             } catch (e: Exception) {
                 closeWifiInternal()
                 wifiStatus = "Failed: ${e.message ?: "Check TV IP, Port & PIN"}"
@@ -118,91 +222,34 @@ object RemoteTransportManager {
         try { wifiSocket?.close() } catch (_: Exception) {}
         wifiWriter = null
         wifiSocket = null
+        connectedTvName = ""
+        connectedTvPackage = ""
     }
 
-    fun connectBluetooth(
-        ctx: Context,
-        address: String,
-        name: String,
-        btCodeOrUuid: String = "",
-        pairCode: String = ""
-    ) {
-        if (address.isBlank()) {
-            btStatus = "Select paired TV first"
-            notifyStatusChanged()
-            return
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            ctx.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
-        ) {
-            btStatus = "Bluetooth permission required"
-            notifyStatusChanged()
-            return
-        }
-        btStatus = "Connecting to $name..."
-        notifyStatusChanged()
-        ioExecutor.execute {
-            closeBtInternal()
+    private fun startWifiReadLoop(stream: InputStream) {
+        readPool.execute {
             try {
-                val bm = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-                val adapter: BluetoothAdapter? = bm?.adapter
-                val device = adapter?.getRemoteDevice(address)
-                    ?: throw IllegalStateException("Bluetooth adapter unavailable")
-                val targetUuid = resolveBluetoothUuid(btCodeOrUuid)
-                val sock = device.createRfcommSocketToServiceRecord(targetUuid)
-                try { adapter.cancelDiscovery() } catch (_: SecurityException) {}
-                sock.connect()
-                val writer = BufferedWriter(OutputStreamWriter(sock.outputStream, Charsets.UTF_8))
-                if (pairCode.isNotBlank()) {
-                    writer.write("PAIR:${pairCode.trim()}\n")
-                    writer.flush()
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).forEachLine { line ->
+                    when {
+                        line.startsWith("HELLO:") -> {
+                            val parts = line.split(":", limit = 3)
+                            connectedTvName = parts.getOrNull(1)?.trim().orEmpty()
+                            connectedTvPackage = parts.getOrNull(2)?.trim().orEmpty()
+                            notifyStatusChanged()
+                        }
+                        line == "FOCUS:TEXT_ON" -> notifyTextFocus(true)
+                        line == "FOCUS:TEXT_OFF" -> notifyTextFocus(false)
+                    }
                 }
-                btSocket = sock
-                btWriter = writer
-                btStatus = "Connected ($name)"
-            } catch (e: Exception) {
-                closeBtInternal()
-                btStatus = "Failed: ${e.message ?: "Check BT Pair Code / TV App"}"
-            }
-            notifyStatusChanged()
-        }
-    }
-
-    fun disconnectBluetooth() {
-        ioExecutor.execute {
-            closeBtInternal()
-            btStatus = "Disconnected"
-            notifyStatusChanged()
-        }
-    }
-
-    private fun closeBtInternal() {
-        try { btWriter?.close() } catch (_: Exception) {}
-        try { btSocket?.close() } catch (_: Exception) {}
-        btWriter = null
-        btSocket = null
-    }
-
-    fun sendBroadcastCommand(
-        ctx: Context,
-        targetPkg: String,
-        keyCode: Int,
-        actionName: String,
-        longPress: Boolean = false,
-        textChar: String? = null
-    ) {
-        val intent = Intent(ACTION_REMOTE_KEY).apply {
-            if (targetPkg.isNotBlank() && targetPkg != RemotePrefs.TARGET_ALL) {
-                setPackage(targetPkg)
-            }
-            putExtra(EXTRA_KEY_CODE, keyCode)
-            putExtra(EXTRA_ACTION_NAME, actionName)
-            putExtra(EXTRA_LONG_PRESS, longPress)
-            if (textChar != null) {
-                putExtra(EXTRA_TEXT_CHAR, textChar)
+            } catch (_: Exception) {
+            } finally {
+                if (isWifiConnected()) {
+                    closeWifiInternal()
+                    wifiStatus = "Disconnected"
+                    notifyStatusChanged()
+                }
             }
         }
-        ctx.sendBroadcast(intent)
     }
 
     fun sendWifiCommand(prefs: RemotePrefs, keyCode: Int, longPress: Boolean = false, textChar: String? = null) {
@@ -227,6 +274,7 @@ object RemoteTransportManager {
                     wifiSocket = sock
                     wifiWriter = writer
                     wifiStatus = "Connected ($host:${prefs.wifiPort})"
+                    startWifiReadLoop(sock.getInputStream())
                     notifyStatusChanged()
                 }
                 wifiWriter?.apply {
@@ -236,51 +284,6 @@ object RemoteTransportManager {
             } catch (e: Exception) {
                 closeWifiInternal()
                 wifiStatus = "Lost connection: ${e.message ?: "Retry"}"
-                notifyStatusChanged()
-            }
-        }
-    }
-
-    fun sendBluetoothCommand(ctx: Context, prefs: RemotePrefs, keyCode: Int, longPress: Boolean = false, textChar: String? = null) {
-        val line = if (!textChar.isNullOrEmpty() && keyCode == 0) {
-            "TEXT:$textChar\n"
-        } else {
-            val lp = if (longPress) 1 else 0
-            "KEY:$keyCode:$lp:${textChar ?: ""}\n"
-        }
-        ioExecutor.execute {
-            try {
-                if (btWriter == null || btSocket?.isConnected != true) {
-                    val addr = prefs.btDeviceAddress
-                    if (addr.isBlank()) return@execute
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                        ctx.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        return@execute
-                    }
-                    val bm = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-                    val device = bm?.adapter?.getRemoteDevice(addr) ?: return@execute
-                    val targetUuid = resolveBluetoothUuid(prefs.btPairCodeOrUuid)
-                    val sock = device.createRfcommSocketToServiceRecord(targetUuid)
-                    sock.connect()
-                    val writer = BufferedWriter(OutputStreamWriter(sock.outputStream, Charsets.UTF_8))
-                    val pin = prefs.btPairCodeOrUuid.trim().takeIf { it.isNotEmpty() && !it.contains("-") }
-                        ?: prefs.wifiPairCode
-                    if (pin.isNotBlank()) {
-                        writer.write("PAIR:$pin\n")
-                    }
-                    btSocket = sock
-                    btWriter = writer
-                    btStatus = "Connected (${prefs.btDeviceName})"
-                    notifyStatusChanged()
-                }
-                btWriter?.apply {
-                    write(line)
-                    flush()
-                }
-            } catch (e: Exception) {
-                closeBtInternal()
-                btStatus = "Lost BT: ${e.message ?: "Reconnect"}"
                 notifyStatusChanged()
             }
         }
@@ -329,13 +332,16 @@ object RemoteTransportManager {
         else -> 0
     }
 
-    const val TV_BRIDGE_CODE_SNIPPET = """// Drop TvRemoteBridge.kt into your Main Android TV App
+    const val TV_BRIDGE_CODE_SNIPPET = """// Optional helper ONLY for Mobile Test (Local Broadcast) & Wi-Fi TV (Two-Way Auto-QWERTY).
+// NOTE: Universal TV (Bluetooth HID) mode needs ZERO code on the TV!
+//
+// Drop TvRemoteBridge.kt into your Main Android TV App:
 // Call TvRemoteBridge.attach(this) { info -> /* display info.ip, info.wifiPort, info.pairCode */ }
+// Call TvRemoteBridge.detach(this) inside onDestroy().
 
 package your.tv.app
 
 import android.app.Activity
-import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -343,43 +349,46 @@ import android.content.IntentFilter
 import android.os.Build
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.ViewTreeObserver
 import android.widget.EditText
 import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.OutputStream
+import java.io.OutputStreamWriter
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
-import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 
 data class PairingInfo(
     val ip: String,
     val wifiPort: Int,
-    val pairCode: String,
-    val btUuid: String
+    val pairCode: String
 )
 
 object TvRemoteBridge {
     private const val ACTION_REMOTE = "shree.remote.sim.ACTION_REMOTE_KEY"
     private var receiver: BroadcastReceiver? = null
+    private var focusListener: ViewTreeObserver.OnGlobalFocusChangeListener? = null
     @Volatile private var running = false
+    @Volatile private var lastTextFocus = false
     private val pool = Executors.newCachedThreadPool()
+    private val clientWriters = CopyOnWriteArrayList<BufferedWriter>()
 
     @Volatile var activePairCode: String = ""
         private set
     @Volatile var activeWifiPort: Int = 0
         private set
-    @Volatile var activeBtUuid: String = ""
-        private set
 
     fun attach(activity: Activity, onPairingReady: ((PairingInfo) -> Unit)? = null) {
         running = true
         val pin = (1000..9999).random().toString()
-        val btUuid = UUID.nameUUIDFromBytes(("TVREMOTE-" + pin).toByteArray(Charsets.UTF_8))
         activePairCode = pin
-        activeBtUuid = btUuid.toString()
 
-        // 1. Local Broadcast (Mobile Testing without changing keyboard)
+        // 1. Local Broadcast (Mobile Test — keeps phone keyboard as Gboard)
         val rec = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 val code = intent?.getIntExtra("key_code", 0) ?: 0
@@ -396,6 +405,17 @@ object TvRemoteBridge {
             activity.registerReceiver(rec, filter)
         }
 
+        // Watch text input focus so remote auto-opens QWERTY below D-Pad
+        val fl = ViewTreeObserver.OnGlobalFocusChangeListener { _, newFocus ->
+            val isText = newFocus is EditText || (newFocus?.onCheckIsTextEditor() == true)
+            if (isText != lastTextFocus) {
+                lastTextFocus = isText
+                broadcastToClients(if (isText) "FOCUS:TEXT_ON\n" else "FOCUS:TEXT_OFF\n")
+            }
+        }
+        focusListener = fl
+        activity.window.decorView.viewTreeObserver.addOnGlobalFocusChangeListener(fl)
+
         // 2. Dynamic Wi-Fi TCP Server (OS picks any free port)
         pool.execute {
             try {
@@ -403,25 +423,12 @@ object TvRemoteBridge {
                     activeWifiPort = server.localPort
                     val ip = getLocalIpv4()
                     activity.runOnUiThread {
-                        onPairingReady?.invoke(PairingInfo(ip, activeWifiPort, pin, activeBtUuid))
+                        onPairingReady?.invoke(PairingInfo(ip, activeWifiPort, pin))
                     }
                     while (running) {
                         val client = server.accept()
-                        pool.execute { readStream(activity, client.getInputStream()) }
+                        pool.execute { handleClient(activity, client.getInputStream(), client.getOutputStream()) }
                     }
-                }
-            } catch (_: Exception) {}
-        }
-
-        // 3. Dynamic Bluetooth SPP Server (UUID derived from Pair Code)
-        pool.execute {
-            try {
-                val bm = activity.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-                val adapter = bm?.adapter ?: return@execute
-                val server = adapter.listenUsingRfcommWithServiceRecord("TVRemoteBridge", btUuid)
-                while (running) {
-                    val sock = server.accept()
-                    pool.execute { readStream(activity, sock.inputStream) }
                 }
             } catch (_: Exception) {}
         }
@@ -431,12 +438,23 @@ object TvRemoteBridge {
         running = false
         receiver?.let { try { activity.unregisterReceiver(it) } catch (_: Exception) {} }
         receiver = null
+        focusListener?.let {
+            try { activity.window.decorView.viewTreeObserver.removeOnGlobalFocusChangeListener(it) } catch (_: Exception) {}
+        }
+        focusListener = null
+        clientWriters.clear()
     }
 
-    private fun readStream(activity: Activity, stream: java.io.InputStream) {
+    private fun handleClient(activity: Activity, input: InputStream, output: OutputStream) {
+        val writer = BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8))
+        clientWriters.add(writer)
         try {
+            writer.write("HELLO:" + Build.MODEL + ":" + activity.packageName + "\n")
+            if (lastTextFocus) writer.write("FOCUS:TEXT_ON\n")
+            writer.flush()
+
             var authorized = activePairCode.isEmpty()
-            BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).forEachLine { line ->
+            BufferedReader(InputStreamReader(input, Charsets.UTF_8)).forEachLine { line ->
                 if (line.startsWith("PAIR:")) {
                     authorized = line.removePrefix("PAIR:").trim() == activePairCode
                     return@forEachLine
@@ -450,7 +468,23 @@ object TvRemoteBridge {
                     dispatchToActivity(activity, code, lp, ch)
                 }
             }
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+        } finally {
+            clientWriters.remove(writer)
+        }
+    }
+
+    private fun broadcastToClients(msg: String) {
+        pool.execute {
+            clientWriters.forEach { w ->
+                try {
+                    w.write(msg)
+                    w.flush()
+                } catch (_: Exception) {
+                    clientWriters.remove(w)
+                }
+            }
+        }
     }
 
     private fun getLocalIpv4(): String {

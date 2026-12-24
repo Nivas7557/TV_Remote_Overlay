@@ -10,10 +10,10 @@ class RemotePrefs(private val ctx: Context) {
         const val MODE_DPAD = "dpad"
         const val MODE_GESTURE = "gesture"
 
-        const val ENGINE_BROADCAST = "broadcast"
-        const val ENGINE_WIFI = "wifi"
-        const val ENGINE_BLUETOOTH = "bluetooth"
-        const val ENGINE_A11Y = "a11y"
+        // Clean 3-mode architecture
+        const val ENGINE_BROADCAST = "broadcast"      // Mode 1: Mobile Test (Local Broadcast)
+        const val ENGINE_UNIVERSAL_HID = "hid"        // Mode 2: Universal TV (Bluetooth HID, API 28+)
+        const val ENGINE_WIFI = "wifi"                // Mode 3: Wi-Fi TV (Manual IP:Port:PIN)
 
         const val TARGET_ALL = "*"
         const val DEFAULT_WIFI_PORT = 7079
@@ -32,7 +32,14 @@ class RemotePrefs(private val ctx: Context) {
         }
 
     var engineMode: String
-        get() = prefs.getString("engine_mode", ENGINE_BROADCAST) ?: ENGINE_BROADCAST
+        get() {
+            val saved = prefs.getString("engine_mode", ENGINE_BROADCAST) ?: ENGINE_BROADCAST
+            return when (saved) {
+                ENGINE_BROADCAST, ENGINE_UNIVERSAL_HID, ENGINE_WIFI -> saved
+                "bluetooth" -> ENGINE_UNIVERSAL_HID
+                else -> ENGINE_BROADCAST
+            }
+        }
         set(value) {
             prefs.edit().putString("engine_mode", value).apply()
             notifyStateChanged()
@@ -77,19 +84,13 @@ class RemotePrefs(private val ctx: Context) {
             prefs.edit().putString("wifi_pair_code", value.trim()).apply()
         }
 
-    var btPairCodeOrUuid: String
-        get() = prefs.getString("bt_pair_code", "") ?: ""
-        set(value) {
-            prefs.edit().putString("bt_pair_code", value.trim()).apply()
-        }
-
-    var btDeviceName: String
+    var hidDeviceName: String
         get() = prefs.getString("bt_name", "") ?: ""
         set(value) {
             prefs.edit().putString("bt_name", value).apply()
         }
 
-    var btDeviceAddress: String
+    var hidDeviceAddress: String
         get() = prefs.getString("bt_addr", "") ?: ""
         set(value) {
             prefs.edit().putString("bt_addr", value).apply()
@@ -102,11 +103,17 @@ class RemotePrefs(private val ctx: Context) {
             ctx.sendBroadcast(Intent(ACTION_OPACITY_CHANGED).setPackage(ctx.packageName))
         }
 
-    var showFocusRing: Boolean
-        get() = prefs.getBoolean("show_focus_ring", true)
+    var overlayScale: Float
+        get() = prefs.getFloat("overlay_scale", 1.0f).coerceIn(0.70f, 1.45f)
         set(value) {
-            prefs.edit().putBoolean("show_focus_ring", value).apply()
+            prefs.edit().putFloat("overlay_scale", value.coerceIn(0.70f, 1.45f)).apply()
             notifyStateChanged()
+        }
+
+    var autoQwertyOnTextFocus: Boolean
+        get() = prefs.getBoolean("auto_qwerty_focus", true)
+        set(value) {
+            prefs.edit().putBoolean("auto_qwerty_focus", value).apply()
         }
 
     var hapticFeedback: Boolean

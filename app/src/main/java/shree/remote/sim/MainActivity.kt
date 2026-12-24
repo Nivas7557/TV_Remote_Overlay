@@ -1,8 +1,10 @@
 package shree.remote.sim
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -21,7 +23,6 @@ import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
-import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -33,37 +34,43 @@ import android.widget.Toast
 
 class MainActivity : Activity() {
 
+    companion object {
+        private const val REQ_NOTIF = 101
+        private const val REQ_BT_PICK = 102
+        private const val REQ_BT_DISCOVER = 103
+        private const val REQ_BT_CONNECT = 104
+    }
+
     private lateinit var prefs: RemotePrefs
+    private lateinit var connectedDeviceTv: TextView
+    private lateinit var disconnectTvBtn: TextView
     private lateinit var readinessBannerTv: TextView
 
-    // Top mode tabs
-    private lateinit var tabBroadcastTv: TextView
+    // Clean 3 Mode Tabs
+    private lateinit var tabMobileTestTv: TextView
+    private lateinit var tabUniversalTv: TextView
     private lateinit var tabWifiTv: TextView
-    private lateinit var tabBtTv: TextView
-    private lateinit var tabA11yTv: TextView
 
     // Tab panels
-    private lateinit var broadcastPanel: LinearLayout
+    private lateinit var mobileTestPanel: LinearLayout
+    private lateinit var universalPanel: LinearLayout
     private lateinit var wifiPanel: LinearLayout
-    private lateinit var btPanel: LinearLayout
-    private lateinit var a11yPanel: LinearLayout
 
     // Status & config text views
     private lateinit var simToggleTv: TextView
     private lateinit var overlayStatusTv: TextView
     private lateinit var accessStatusTv: TextView
     private lateinit var targetAppTv: TextView
+    private lateinit var hidDeviceTv: TextView
+    private lateinit var hidStatusTv: TextView
     private lateinit var wifiStatusTv: TextView
     private lateinit var wifiHostInput: EditText
     private lateinit var wifiPortInput: EditText
     private lateinit var wifiPairInput: EditText
-    private lateinit var btDeviceTv: TextView
-    private lateinit var btPairInput: EditText
-    private lateinit var btStatusTv: TextView
-    private lateinit var imeStatusTv: TextView
-    private lateinit var focusRingTv: TextView
     private lateinit var modeValueTv: TextView
     private lateinit var qwertyDefaultTv: TextView
+    private lateinit var autoQwertyTv: TextView
+    private lateinit var overlayScaleTv: TextView
     private lateinit var launchTargetBtn: View
 
     private val transportStatusListener: () -> Unit = { refreshConnectionStatuses() }
@@ -74,7 +81,7 @@ class MainActivity : Activity() {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
             }
         }
         buildGlossySettingsUi()
@@ -83,6 +90,12 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         RemoteTransportManager.addStatusListener(transportStatusListener)
+        if (prefs.engineMode == RemotePrefs.ENGINE_UNIVERSAL_HID &&
+            BluetoothHidController.isSupported() &&
+            BluetoothHidController.hasConnectPermission(this)
+        ) {
+            BluetoothHidController.ensureRegistered(this)
+        }
         refreshStatus()
     }
 
@@ -93,8 +106,12 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 102 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            showPairedBluetoothPicker()
+        val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        if (!granted) return
+        when (requestCode) {
+            REQ_BT_PICK -> showPairedTvPicker()
+            REQ_BT_DISCOVER -> makePhoneDiscoverable()
+            REQ_BT_CONNECT -> BluetoothHidController.connect(this, prefs.hidDeviceAddress, prefs.hidDeviceName)
         }
     }
 
@@ -125,13 +142,13 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
         })
         root.addView(TextView(this).apply {
-            text = "Mobile TV App Testing + Wi-Fi & Bluetooth Android TV Remote"
+            text = "Mobile TV App Testing + Universal Bluetooth HID TV Remote + Wi-Fi TV"
             textSize = 12f
             setTextColor(Color.rgb(155, 195, 245))
             setPadding(0, dp(3), 0, dp(12))
         })
 
-        // Top 4 Mode Tabs
+        // Clean 3 Mode Tabs
         val tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -141,16 +158,48 @@ class MainActivity : Activity() {
                 setStroke(dp(1), Color.argb(110, 120, 195, 255))
             }
         }
-        tabBroadcastTv = makeTabButton("Broadcast") { selectEngineTab(RemotePrefs.ENGINE_BROADCAST) }
+        tabMobileTestTv = makeTabButton("Mobile Test") { selectEngineTab(RemotePrefs.ENGINE_BROADCAST) }
+        tabUniversalTv = makeTabButton("Universal TV") { selectEngineTab(RemotePrefs.ENGINE_UNIVERSAL_HID) }
         tabWifiTv = makeTabButton("Wi-Fi TV") { selectEngineTab(RemotePrefs.ENGINE_WIFI) }
-        tabBtTv = makeTabButton("Bluetooth") { selectEngineTab(RemotePrefs.ENGINE_BLUETOOTH) }
-        tabA11yTv = makeTabButton("A11Y/IME") { selectEngineTab(RemotePrefs.ENGINE_A11Y) }
 
-        tabBar.addView(tabBroadcastTv, LinearLayout.LayoutParams(0, -2, 1f))
+        tabBar.addView(tabMobileTestTv, LinearLayout.LayoutParams(0, -2, 1f))
+        tabBar.addView(tabUniversalTv, LinearLayout.LayoutParams(0, -2, 1f))
         tabBar.addView(tabWifiTv, LinearLayout.LayoutParams(0, -2, 1f))
-        tabBar.addView(tabBtTv, LinearLayout.LayoutParams(0, -2, 1f))
-        tabBar.addView(tabA11yTv, LinearLayout.LayoutParams(0, -2, 1f))
         root.addView(tabBar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+
+        // Connected Device / TV Info Bar
+        val connectedBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(18, 30, 62))
+                cornerRadius = dpF(14f)
+                setStroke(dp(1), Color.argb(140, 100, 210, 255))
+            }
+        }
+        connectedDeviceTv = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        disconnectTvBtn = TextView(this).apply {
+            text = "Disconnect"
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(175, 58, 72))
+                cornerRadius = dpF(10f)
+            }
+            visibility = View.GONE
+            setOnClickListener {
+                RemoteTransportManager.disconnectActive(prefs.engineMode)
+            }
+        }
+        connectedBar.addView(connectedDeviceTv, LinearLayout.LayoutParams(0, -2, 1f))
+        connectedBar.addView(disconnectTvBtn, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
+        root.addView(connectedBar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
 
         // Live Readiness Banner
         readinessBannerTv = TextView(this).apply {
@@ -166,15 +215,13 @@ class MainActivity : Activity() {
         root.addView(readinessBannerTv, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
 
         // --- TAB PANELS ---
-        broadcastPanel = buildBroadcastPanel()
+        mobileTestPanel = buildMobileTestPanel()
+        universalPanel = buildUniversalTvPanel()
         wifiPanel = buildWifiPanel()
-        btPanel = buildBluetoothPanel()
-        a11yPanel = buildA11yPanel()
 
-        root.addView(broadcastPanel)
+        root.addView(mobileTestPanel)
+        root.addView(universalPanel)
         root.addView(wifiPanel)
-        root.addView(btPanel)
-        root.addView(a11yPanel)
 
         // --- COMMON CONTROLS ---
         simToggleTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD }
@@ -189,12 +236,12 @@ class MainActivity : Activity() {
         })
 
         accessStatusTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD }
-        root.addView(makeGlossyCard("PERMISSION 2: ACCESSIBILITY WINDOW WATCHER", accessStatusTv, "Auto-shows overlay ONLY on your Target App & renders floating window") {
+        root.addView(makeGlossyCard("PERMISSION 2: ACCESSIBILITY OVERLAY WATCHER", accessStatusTv, "Shows overlay on your Target App & auto-opens QWERTY on EditText focus") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         })
 
         targetAppTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(92, 215, 255)) }
-        root.addView(makeGlossyCard("TARGET TV APP LOCK (MOBILE TESTING)", targetAppTv, "Overlay shows ONLY when this app is open (Mobile + Leanback apps)") {
+        root.addView(makeGlossyCard("TARGET TV APP LOCK (MOBILE TEST)", targetAppTv, "Floating remote auto-shows ONLY when this app is open") {
             showTargetAppPicker()
         })
 
@@ -205,8 +252,20 @@ class MainActivity : Activity() {
         })
 
         qwertyDefaultTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(92, 235, 255)) }
-        root.addView(makeGlossyCard("OVERLAY KEYPAD STATE", qwertyDefaultTv, "Toggle Compact D-Pad vs Expanded QWERTY + 0-9 + Arrows (or tap ⌨ on overlay)") {
+        root.addView(makeGlossyCard("OVERLAY KEYPAD STATE", qwertyDefaultTv, "Toggle Compact D-Pad vs Split D-Pad + QWERTY (or tap ⌨ on overlay)") {
             prefs.overlayExpandedQwerty = !prefs.overlayExpandedQwerty
+            refreshStatus()
+        })
+
+        autoQwertyTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD }
+        root.addView(makeGlossyCard("AUTO-OPEN QWERTY ON TEXT FOCUS", autoQwertyTv, "Slides D-Pad up & opens QWERTY when Search/EditText is focused; closes on ↵ DONE") {
+            prefs.autoQwertyOnTextFocus = !prefs.autoQwertyOnTextFocus
+            refreshStatus()
+        })
+
+        overlayScaleTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(165, 215, 255)) }
+        root.addView(makeGlossyCard("OVERLAY SIZE SCALE", overlayScaleTv, "Drag bottom-right corner handle (◢) on overlay to resize (70% - 145%). Tap to reset 100%.") {
+            prefs.overlayScale = 1.0f
             refreshStatus()
         })
 
@@ -255,7 +314,7 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.rgb(92, 245, 215))
         }
-        root.addView(makeGlossyCard("TEST & VERIFY", testTv, "Test Broadcast D-Pad, QWERTY Search typing, and Focus navigation now") {
+        root.addView(makeGlossyCard("TEST & VERIFY", testTv, "Test Mobile Broadcast D-Pad, auto-QWERTY Search Box, and Focus cards now") {
             startActivity(Intent(this, TvTestActivity::class.java))
         })
 
@@ -274,21 +333,94 @@ class MainActivity : Activity() {
         setContentView(scroll)
     }
 
-    private fun buildBroadcastPanel(): LinearLayout {
+    private fun buildMobileTestPanel(): LinearLayout {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val infoTv = TextView(this).apply {
-            text = "Active • Keeps your default phone keyboard untouched!"
+            text = "Active • Keeps Gboard untouched! Direct Local Broadcast."
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.rgb(88, 245, 165))
         }
         box.addView(makeGlossyCard(
-            "LOCAL BROADCAST MODE (MOBILE TV TESTING)",
+            "MODE 1: MOBILE TEST (LOCAL BROADCAST)",
             infoTv,
-            "Sends D-Pad & QWERTY keys directly to your TV app via TvRemoteBridge. Tap to view & copy helper code."
+            "Test your Android TV app directly on your phone using TvRemoteBridge.kt. Tap here to view & copy the helper code."
         ) {
             showTvBridgeCodeDialog()
         })
+        return box
+    }
+
+    private fun buildUniversalTvPanel(): LinearLayout {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.rgb(34, 38, 86), Color.rgb(18, 22, 54))
+            ).apply {
+                cornerRadius = dpF(18f)
+                setStroke(dp(1), Color.argb(145, 168, 175, 255))
+            }
+        }
+        card.addView(TextView(this).apply {
+            text = "MODE 2: UNIVERSAL TV REMOTE (BLUETOOTH HID • NO TV CODE)"
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(185, 195, 255))
+        })
+
+        hidDeviceTv = TextView(this).apply {
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(0, dp(4), 0, dp(2))
+        }
+        card.addView(hidDeviceTv)
+
+        hidStatusTv = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(8))
+        }
+        card.addView(hidStatusTv)
+
+        card.addView(TextView(this).apply {
+            text = "Works like a real physical remote on the ENTIRE TV (Home, Settings, YouTube, Netflix, Volume, Power & Typing). Zero app code needed on TV! (Android 9+)"
+            textSize = 11f
+            setTextColor(Color.argb(195, 215, 225, 255))
+            setPadding(0, 0, 0, dp(10))
+        })
+
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row1.addView(makeActionPill("1. Make Discoverable", false) {
+            ensureBtDiscoverPermissionAndAdvertise()
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
+
+        row1.addView(makeActionPill("2. Pick Paired TV", false) {
+            ensureBtConnectPermissionAndPick()
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        card.addView(row1, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row2.addView(makeActionPill("3. Connect TV Remote", true) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), REQ_BT_CONNECT)
+            } else {
+                BluetoothHidController.connect(this, prefs.hidDeviceAddress, prefs.hidDeviceName)
+            }
+        }, LinearLayout.LayoutParams(0, -2, 1.4f).apply { rightMargin = dp(6) })
+
+        row2.addView(makeActionPill("Open Remote", false) {
+            startActivity(Intent(this, HandheldRemoteActivity::class.java))
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        card.addView(row2)
+
+        box.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
         return box
     }
 
@@ -307,7 +439,7 @@ class MainActivity : Activity() {
             }
         }
         card.addView(TextView(this).apply {
-            text = "WI-FI TV REMOTE (MANUAL PAIRING)"
+            text = "MODE 3: WI-FI TV REMOTE (MANUAL PAIRING + AUTO-QWERTY)"
             textSize = 10f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.rgb(165, 190, 230))
@@ -373,7 +505,7 @@ class MainActivity : Activity() {
             RemoteTransportManager.connectWifi(prefs.wifiHost, prefs.wifiPort, prefs.wifiPairCode)
         }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
 
-        btnRow.addView(makeActionPill("Handheld Remote", false) {
+        btnRow.addView(makeActionPill("Open Remote", false) {
             saveWifiInputs()
             startActivity(Intent(this, HandheldRemoteActivity::class.java))
         }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
@@ -387,120 +519,12 @@ class MainActivity : Activity() {
         return box
     }
 
-    private fun buildBluetoothPanel(): LinearLayout {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.rgb(28, 42, 82), Color.rgb(16, 24, 52))
-            ).apply {
-                cornerRadius = dpF(18f)
-                setStroke(dp(1), Color.argb(130, 120, 195, 255))
-            }
-        }
-        card.addView(TextView(this).apply {
-            text = "BLUETOOTH TV REMOTE (MANUAL PAIR CODE / UUID)"
-            textSize = 10f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(165, 190, 230))
-        })
-
-        btDeviceTv = TextView(this).apply {
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(168, 175, 255))
-            setPadding(0, dp(4), 0, dp(2))
-        }
-        card.addView(btDeviceTv)
-
-        btStatusTv = TextView(this).apply {
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, 0, dp(6))
-        }
-        card.addView(btStatusTv)
-
-        btPairInput = EditText(this).apply {
-            hint = "TV Pair Code (e.g. 4829) or paste full UUID"
-            setText(prefs.btPairCodeOrUuid)
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.argb(150, 180, 210, 245))
-            setSingleLine(true)
-            inputType = InputType.TYPE_CLASS_TEXT
-        }
-        card.addView(btPairInput, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
-
-        val saveBtInput = {
-            prefs.btPairCodeOrUuid = btPairInput.text.toString().trim()
-        }
-
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnRow.addView(makeActionPill("Pick Paired TV", false) {
-            saveBtInput()
-            ensureBluetoothPermissionAndPick()
-        }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
-
-        btnRow.addView(makeActionPill("Connect BT", true) {
-            saveBtInput()
-            val code = prefs.btPairCodeOrUuid
-            val pin = if (code.isNotEmpty() && !code.contains("-")) code else prefs.wifiPairCode
-            RemoteTransportManager.connectBluetooth(
-                this,
-                prefs.btDeviceAddress,
-                prefs.btDeviceName,
-                code,
-                pin
-            )
-        }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
-
-        btnRow.addView(makeActionPill("Handheld", false) {
-            saveBtInput()
-            startActivity(Intent(this, HandheldRemoteActivity::class.java))
-        }, LinearLayout.LayoutParams(-2, -2))
-
-        card.addView(btnRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
-        card.addView(makeActionPill("View & Copy TV Bridge Code (Required in TV App)", false) {
-            showTvBridgeCodeDialog()
-        }, LinearLayout.LayoutParams(-1, -2))
-
-        box.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
-        return box
-    }
-
-    private fun buildA11yPanel(): LinearLayout {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        focusRingTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD }
-        box.addView(makeGlossyCard("VISUAL FOCUS RING (ACCESSIBILITY MODE)", focusRingTv, "Draws a glowing cyan highlight box around focused items on third-party apps") {
-            prefs.showFocusRing = !prefs.showFocusRing
-            refreshStatus()
-        })
-
-        imeStatusTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD }
-        box.addView(makeGlossyCard(
-            "OPTIONAL HARDWARE KEY INJECTOR (IME)",
-            imeStatusTv,
-            "Only needed for third-party TV apps without TvRemoteBridge"
-        ) {
-            if (!RemoteInputMethodService.isImeEnabled(this)) {
-                startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-            } else {
-                val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
-                imm?.showInputMethodPicker()
-            }
-        })
-        return box
-    }
-
     private fun makeTabButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
         text = label
-        textSize = 11f
+        textSize = 12f
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
-        setPadding(dp(4), dp(10), dp(4), dp(10))
+        setPadding(dp(6), dp(10), dp(6), dp(10))
         setOnClickListener { onClick() }
     }
 
@@ -521,6 +545,12 @@ class MainActivity : Activity() {
 
     private fun selectEngineTab(engine: String) {
         prefs.engineMode = engine
+        if (engine == RemotePrefs.ENGINE_UNIVERSAL_HID &&
+            BluetoothHidController.isSupported() &&
+            BluetoothHidController.hasConnectPermission(this)
+        ) {
+            BluetoothHidController.ensureRegistered(this)
+        }
         refreshStatus()
     }
 
@@ -567,64 +597,41 @@ class MainActivity : Activity() {
 
     private fun refreshStatus() {
         val engine = prefs.engineMode
-        styleTab(tabBroadcastTv, engine == RemotePrefs.ENGINE_BROADCAST)
+        styleTab(tabMobileTestTv, engine == RemotePrefs.ENGINE_BROADCAST)
+        styleTab(tabUniversalTv, engine == RemotePrefs.ENGINE_UNIVERSAL_HID)
         styleTab(tabWifiTv, engine == RemotePrefs.ENGINE_WIFI)
-        styleTab(tabBtTv, engine == RemotePrefs.ENGINE_BLUETOOTH)
-        styleTab(tabA11yTv, engine == RemotePrefs.ENGINE_A11Y)
 
-        broadcastPanel.visibility = if (engine == RemotePrefs.ENGINE_BROADCAST) View.VISIBLE else View.GONE
+        mobileTestPanel.visibility = if (engine == RemotePrefs.ENGINE_BROADCAST) View.VISIBLE else View.GONE
+        universalPanel.visibility = if (engine == RemotePrefs.ENGINE_UNIVERSAL_HID) View.VISIBLE else View.GONE
         wifiPanel.visibility = if (engine == RemotePrefs.ENGINE_WIFI) View.VISIBLE else View.GONE
-        btPanel.visibility = if (engine == RemotePrefs.ENGINE_BLUETOOTH) View.VISIBLE else View.GONE
-        a11yPanel.visibility = if (engine == RemotePrefs.ENGINE_A11Y) View.VISIBLE else View.GONE
 
         val canOverlay = Settings.canDrawOverlays(this)
         overlayStatusTv.text = if (canOverlay) "✓ Granted" else "Tap to Grant Overlay Permission"
         overlayStatusTv.setTextColor(if (canOverlay) Color.rgb(88, 245, 165) else Color.rgb(255, 130, 130))
 
         val accessEnabled = isAccessibilityEnabled()
-        accessStatusTv.text = if (accessEnabled) "✓ Active" else "Tap to Enable TV Remote Window Watcher"
+        accessStatusTv.text = if (accessEnabled) "✓ Active" else "Tap to Enable TV Remote Overlay Watcher"
         accessStatusTv.setTextColor(if (accessEnabled) Color.rgb(88, 245, 165) else Color.rgb(255, 195, 95))
 
-        val imeEnabled = RemoteInputMethodService.isImeEnabled(this)
-        val imeSelected = RemoteInputMethodService.isImeSelected(this)
         when {
-            imeSelected -> {
-                imeStatusTv.text = "✓ Active (Hardware KeyEvents)"
-                imeStatusTv.setTextColor(Color.rgb(88, 245, 165))
-            }
-            imeEnabled -> {
-                imeStatusTv.text = "Enabled • Tap to Select as Keyboard"
-                imeStatusTv.setTextColor(Color.rgb(92, 215, 255))
-            }
-            else -> {
-                imeStatusTv.text = "Tap to Enable (Optional)"
-                imeStatusTv.setTextColor(Color.rgb(255, 195, 95))
-            }
-        }
-
-        when {
-            !canOverlay && (engine == RemotePrefs.ENGINE_BROADCAST || engine == RemotePrefs.ENGINE_A11Y) -> {
+            !canOverlay && engine == RemotePrefs.ENGINE_BROADCAST -> {
                 readinessBannerTv.text = "Step 1 needed: Grant Display Over Other Apps to show the floating remote."
                 readinessBannerTv.setTextColor(Color.rgb(255, 165, 145))
             }
-            !accessEnabled && (engine == RemotePrefs.ENGINE_BROADCAST || engine == RemotePrefs.ENGINE_A11Y) -> {
+            !accessEnabled && engine == RemotePrefs.ENGINE_BROADCAST -> {
                 readinessBannerTv.text = "Step 2 needed: Enable Accessibility Watcher so the remote shows on your TV app."
                 readinessBannerTv.setTextColor(Color.rgb(255, 205, 115))
             }
             engine == RemotePrefs.ENGINE_BROADCAST -> {
-                readinessBannerTv.text = "✓ Broadcast Mode Ready • Default keyboard stays Gboard. Add TvRemoteBridge.kt to your TV app!"
+                readinessBannerTv.text = "✓ Mobile Test Ready • Gboard stays untouched. Add TvRemoteBridge.kt to your TV app!"
                 readinessBannerTv.setTextColor(Color.rgb(88, 245, 165))
             }
-            engine == RemotePrefs.ENGINE_WIFI -> {
-                readinessBannerTv.text = "Wi-Fi TV Remote • Enter TV IP & tap Connect (or use Handheld Remote)."
-                readinessBannerTv.setTextColor(Color.rgb(92, 225, 255))
-            }
-            engine == RemotePrefs.ENGINE_BLUETOOTH -> {
-                readinessBannerTv.text = "Bluetooth TV Remote • Pick your paired Android TV & tap Connect BT."
-                readinessBannerTv.setTextColor(Color.rgb(168, 175, 255))
+            engine == RemotePrefs.ENGINE_UNIVERSAL_HID -> {
+                readinessBannerTv.text = "Universal TV Remote • Controls Home, YouTube, Netflix, Settings & Volume — zero TV code!"
+                readinessBannerTv.setTextColor(Color.rgb(185, 195, 255))
             }
             else -> {
-                readinessBannerTv.text = "A11Y / IME Fallback Mode Ready • Use Visual Focus Ring or IME Key Injector."
+                readinessBannerTv.text = "Wi-Fi TV Mode • Enter TV IP, Port & PIN to connect with two-way auto-QWERTY."
                 readinessBannerTv.setTextColor(Color.rgb(92, 225, 255))
             }
         }
@@ -640,13 +647,19 @@ class MainActivity : Activity() {
         }
 
         qwertyDefaultTv.text = if (prefs.overlayExpandedQwerty) {
-            "Expanded (0-9 + QWERTY + Mini Arrows)"
+            "Split Mode (Compact D-Pad Top + QWERTY Bottom)"
         } else {
             "Compact D-Pad (Tap ⌨ on remote to expand QWERTY)"
         }
 
-        focusRingTv.text = if (prefs.showFocusRing) "● ON (Glowing Cyan Box)" else "○ OFF"
-        focusRingTv.setTextColor(if (prefs.showFocusRing) Color.rgb(92, 235, 255) else Color.rgb(180, 195, 220))
+        autoQwertyTv.text = if (prefs.autoQwertyOnTextFocus) {
+            "● ON (Auto-Switch on Search / EditText)"
+        } else {
+            "○ OFF (Manual ⌨ Toggle Only)"
+        }
+        autoQwertyTv.setTextColor(if (prefs.autoQwertyOnTextFocus) Color.rgb(88, 245, 165) else Color.rgb(180, 195, 220))
+
+        overlayScaleTv.text = "${(prefs.overlayScale * 100).toInt()}% Scale (Tap to Reset 100%)"
 
         if (prefs.isGlobalTarget()) {
             targetAppTv.text = "All Apps (Global Mode)"
@@ -665,39 +678,83 @@ class MainActivity : Activity() {
     }
 
     private fun refreshConnectionStatuses() {
+        val summary = RemoteTransportManager.getConnectionSummary(this, prefs)
+        connectedDeviceTv.text = "● ${summary.fullBanner}"
+        connectedDeviceTv.setTextColor(
+            if (summary.isActive) Color.rgb(88, 245, 165)
+            else Color.rgb(255, 195, 95)
+        )
+        disconnectTvBtn.visibility = if (RemoteTransportManager.isExternalConnected(prefs.engineMode)) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+
+        hidDeviceTv.text = if (prefs.hidDeviceName.isNotBlank()) {
+            "Paired TV: ${prefs.hidDeviceName} (${prefs.hidDeviceAddress})"
+        } else {
+            "No TV Selected (Pair once via TV Bluetooth Settings)"
+        }
+        hidStatusTv.text = "Status: ${BluetoothHidController.status}"
+        hidStatusTv.setTextColor(
+            if (BluetoothHidController.isConnected()) Color.rgb(88, 245, 165)
+            else Color.rgb(255, 195, 95)
+        )
+
         wifiStatusTv.text = "Status: ${RemoteTransportManager.wifiStatus}"
         wifiStatusTv.setTextColor(
             if (RemoteTransportManager.isWifiConnected()) Color.rgb(88, 245, 165)
             else Color.rgb(255, 195, 95)
         )
-
-        btDeviceTv.text = if (prefs.btDeviceName.isNotBlank()) {
-            "TV: ${prefs.btDeviceName} (${prefs.btDeviceAddress})"
-        } else {
-            "No Bluetooth TV Selected"
-        }
-        btStatusTv.text = "Status: ${RemoteTransportManager.btStatus}"
-        btStatusTv.setTextColor(
-            if (RemoteTransportManager.isBtConnected()) Color.rgb(88, 245, 165)
-            else Color.rgb(255, 195, 95)
-        )
     }
 
-    private fun ensureBluetoothPermissionAndPick() {
+    private fun ensureBtConnectPermissionAndPick() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
         ) {
-            requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 102)
+            requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), REQ_BT_PICK)
             return
         }
-        showPairedBluetoothPicker()
+        showPairedTvPicker()
     }
 
-    private fun showPairedBluetoothPicker() {
+    private fun ensureBtDiscoverPermissionAndAdvertise() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val missing = ArrayList<String>()
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                missing.add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) != PackageManager.PERMISSION_GRANTED) {
+                missing.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            }
+            if (missing.isNotEmpty()) {
+                requestPermissions(missing.toTypedArray(), REQ_BT_DISCOVER)
+                return
+            }
+        }
+        makePhoneDiscoverable()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun makePhoneDiscoverable() {
+        BluetoothHidController.ensureRegistered(this)
+        val discoverIntent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+            putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 120)
+        }
+        try {
+            startActivity(discoverIntent)
+            Toast.makeText(this, "On your TV: Settings → Remotes & Accessories → Add accessory & pick this phone!", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Enable Bluetooth first: ${e.message ?: "Error"}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun showPairedTvPicker() {
         val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         val adapter = bm?.adapter
         if (adapter == null || !adapter.isEnabled) {
-            Toast.makeText(this, "Turn ON Bluetooth and pair your Android TV first.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Turn ON Bluetooth and pair your TV first.", Toast.LENGTH_LONG).show()
             return
         }
         val paired = try {
@@ -706,7 +763,7 @@ class MainActivity : Activity() {
             emptyList()
         }
         if (paired.isEmpty()) {
-            Toast.makeText(this, "No paired Bluetooth devices found. Pair your TV in Android Bluetooth settings.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "No paired Bluetooth TV found. Tap '1. Make Discoverable' and pair from TV settings.", Toast.LENGTH_LONG).show()
             return
         }
         val labels = paired.map {
@@ -719,8 +776,9 @@ class MainActivity : Activity() {
             .setItems(labels) { _, which ->
                 val dev = paired[which]
                 val name = try { dev.name } catch (_: SecurityException) { "Android TV" } ?: "Android TV"
-                prefs.btDeviceName = name
-                prefs.btDeviceAddress = dev.address
+                prefs.hidDeviceName = name
+                prefs.hidDeviceAddress = dev.address
+                BluetoothHidController.connect(this, dev.address, name)
                 refreshStatus()
             }
             .show()
@@ -738,7 +796,7 @@ class MainActivity : Activity() {
         codeScroll.addView(codeTv)
 
         AlertDialog.Builder(this)
-            .setTitle("Add TvRemoteBridge.kt to Main TV App")
+            .setTitle("Optional TvRemoteBridge.kt (Mobile Test & Wi-Fi)")
             .setView(codeScroll)
             .setPositiveButton("Copy Code") { _, _ ->
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -822,7 +880,7 @@ class MainActivity : Activity() {
         container.addView(listView, LinearLayout.LayoutParams(-1, dp(340)))
 
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Select Target App for TV Remote")
+            .setTitle("Select Target App for Mobile Test")
             .setView(container)
             .setNegativeButton("Cancel", null)
             .create()

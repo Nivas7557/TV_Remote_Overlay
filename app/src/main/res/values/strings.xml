@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">TV Remote Simulator</string>
-    <string name="service_desc">Glossy D-Pad, Hardware Key Injector, and Gesture Trackpad Simulator for testing Android TV apps</string>
-    <string name="ime_label">TV Remote Key Injector</string>
+    <string name="service_desc">Shows the floating TV Remote overlay on your target app and auto-opens the QWERTY keypad when a text field is focused</string>
 </resources>
