@@ -10,6 +10,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
+import android.graphics.Color
 import android.graphics.Path
 import android.graphics.Rect
 import android.media.AudioManager
@@ -68,6 +70,7 @@ class RemoteAccessibilityService : AccessibilityService() {
             ctx = this,
             prefs = prefs,
             onAction = ::performRemoteAction,
+            onTextInput = ::performTextInput,
             onToggleMode = {
                 prefs.overlayMode = if (prefs.overlayMode == RemotePrefs.MODE_DPAD) {
                     RemotePrefs.MODE_GESTURE
@@ -75,11 +78,14 @@ class RemoteAccessibilityService : AccessibilityService() {
                     RemotePrefs.MODE_DPAD
                 }
             },
+            onToggleQwerty = {
+                prefs.overlayExpandedQwerty = !prefs.overlayExpandedQwerty
+            },
             onToggleCollapse = {
                 prefs.overlayCollapsed = !prefs.overlayCollapsed
             },
             onHideOverlay = { prefs.isSimulatorEnabled = false },
-            isHardwareKeyEngineActive = { RemoteInputMethodService.isInjectorBound() }
+            getEngineBadgeLabel = ::currentEngineBadge
         )
 
         val filter = IntentFilter().apply {
@@ -103,8 +109,6 @@ class RemoteAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName || pkg == "com.android.systemui") return
 
-        // Only update foreground package on window transitions or when resolved from active app windows,
-        // so background notifications or IME popups do not hide the remote overlay.
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val resolved = resolveForegroundAppPackage().ifEmpty { pkg }
             if (resolved != currentForegroundPkg) {
@@ -116,6 +120,14 @@ class RemoteAccessibilityService : AccessibilityService() {
             } else {
                 overlay.refreshEngineBadge()
             }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        focusRing.clear()
+        if (overlay.isShowing()) {
+            overlay.show()
         }
     }
 
@@ -132,6 +144,19 @@ class RemoteAccessibilityService : AccessibilityService() {
         }
         overlay.hide()
         focusRing.clear()
+    }
+
+    private fun currentEngineBadge(): Pair<String, Int> = when (prefs.engineMode) {
+        RemotePrefs.ENGINE_BROADCAST -> "BCAST" to Color.rgb(88, 245, 165)
+        RemotePrefs.ENGINE_WIFI -> "WIFI" to Color.rgb(92, 225, 255)
+        RemotePrefs.ENGINE_BLUETOOTH -> "BT" to Color.rgb(168, 175, 255)
+        else -> {
+            if (RemoteInputMethodService.isInjectorBound()) {
+                "KEY" to Color.rgb(88, 245, 165)
+            } else {
+                "A11Y" to Color.rgb(92, 225, 255)
+            }
+        }
     }
 
     private fun resolveForegroundAppPackage(): String {
@@ -163,7 +188,9 @@ class RemoteAccessibilityService : AccessibilityService() {
             return
         }
         val activePkg = currentForegroundPkg.ifEmpty { resolveForegroundAppPackage() }
-        val matchesTarget = prefs.isGlobalTarget() || activePkg == prefs.targetPackage
+        val isExternalTvMode = prefs.engineMode == RemotePrefs.ENGINE_WIFI ||
+            prefs.engineMode == RemotePrefs.ENGINE_BLUETOOTH
+        val matchesTarget = isExternalTvMode || prefs.isGlobalTarget() || activePkg == prefs.targetPackage
         val shouldShow = prefs.isSimulatorEnabled && matchesTarget
         if (shouldShow) {
             if (forceRebuild || !overlay.isShowing()) {
@@ -193,6 +220,12 @@ class RemoteAccessibilityService : AccessibilityService() {
         )
 
         val enabled = prefs.isSimulatorEnabled
+        val modeLabel = when (prefs.engineMode) {
+            RemotePrefs.ENGINE_BROADCAST -> "Broadcast"
+            RemotePrefs.ENGINE_WIFI -> "Wi-Fi TV"
+            RemotePrefs.ENGINE_BLUETOOTH -> "Bluetooth TV"
+            else -> "A11Y/IME"
+        }
         val targetLabel = if (prefs.isGlobalTarget()) "All Apps" else prefs.targetPackage
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
@@ -203,7 +236,7 @@ class RemoteAccessibilityService : AccessibilityService() {
 
         val notif = builder
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle(if (enabled) "TV Remote Simulator: ACTIVE" else "TV Remote Simulator: PAUSED")
+            .setContentTitle(if (enabled) "TV Remote ($modeLabel): ACTIVE" else "TV Remote: PAUSED")
             .setContentText("Target: $targetLabel • Tap action to toggle")
             .setContentIntent(openAppPi)
             .setOngoing(true)
@@ -213,7 +246,76 @@ class RemoteAccessibilityService : AccessibilityService() {
         nm.notify(NOTIF_ID, notif)
     }
 
+    private fun actionToKeyCode(action: GlossyRemoteOverlay.RemoteAction): Int = when (action) {
+        GlossyRemoteOverlay.RemoteAction.UP -> KeyEvent.KEYCODE_DPAD_UP
+        GlossyRemoteOverlay.RemoteAction.DOWN -> KeyEvent.KEYCODE_DPAD_DOWN
+        GlossyRemoteOverlay.RemoteAction.LEFT -> KeyEvent.KEYCODE_DPAD_LEFT
+        GlossyRemoteOverlay.RemoteAction.RIGHT -> KeyEvent.KEYCODE_DPAD_RIGHT
+        GlossyRemoteOverlay.RemoteAction.OK,
+        GlossyRemoteOverlay.RemoteAction.LONG_OK -> KeyEvent.KEYCODE_DPAD_CENTER
+        GlossyRemoteOverlay.RemoteAction.BACK -> KeyEvent.KEYCODE_BACK
+        GlossyRemoteOverlay.RemoteAction.HOME -> KeyEvent.KEYCODE_HOME
+        GlossyRemoteOverlay.RemoteAction.MENU -> KeyEvent.KEYCODE_MENU
+        GlossyRemoteOverlay.RemoteAction.PLAY_PAUSE -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+    }
+
+    private fun performTextInput(text: String) {
+        val keyCode = RemoteTransportManager.charToKeyCode(text)
+        when (prefs.engineMode) {
+            RemotePrefs.ENGINE_BROADCAST -> {
+                RemoteTransportManager.sendBroadcastCommand(
+                    ctx = this,
+                    targetPkg = prefs.targetPackage,
+                    keyCode = keyCode,
+                    actionName = "TEXT",
+                    longPress = false,
+                    textChar = text
+                )
+            }
+            RemotePrefs.ENGINE_WIFI -> {
+                RemoteTransportManager.sendWifiCommand(prefs, keyCode, false, text)
+            }
+            RemotePrefs.ENGINE_BLUETOOTH -> {
+                RemoteTransportManager.sendBluetoothCommand(this, prefs, keyCode, false, text)
+            }
+            else -> {
+                if (keyCode != 0) {
+                    RemoteInputMethodService.injectKeyEvent(keyCode)
+                }
+            }
+        }
+    }
+
     private fun performRemoteAction(action: GlossyRemoteOverlay.RemoteAction) {
+        val keyCode = actionToKeyCode(action)
+        val longPress = action == GlossyRemoteOverlay.RemoteAction.LONG_OK
+
+        when (prefs.engineMode) {
+            RemotePrefs.ENGINE_BROADCAST -> {
+                if (action == GlossyRemoteOverlay.RemoteAction.HOME) {
+                    performGlobalAction(GLOBAL_ACTION_HOME)
+                    return
+                }
+                RemoteTransportManager.sendBroadcastCommand(
+                    ctx = this,
+                    targetPkg = prefs.targetPackage,
+                    keyCode = keyCode,
+                    actionName = action.name,
+                    longPress = longPress
+                )
+                return
+            }
+            RemotePrefs.ENGINE_WIFI -> {
+                RemoteTransportManager.sendWifiCommand(prefs, keyCode, longPress)
+                return
+            }
+            RemotePrefs.ENGINE_BLUETOOTH -> {
+                RemoteTransportManager.sendBluetoothCommand(this, prefs, keyCode, longPress)
+                return
+            }
+        }
+
+        // ENGINE_A11Y (Fallback / third-party apps without TvRemoteBridge)
         when (action) {
             GlossyRemoteOverlay.RemoteAction.BACK -> {
                 focusRing.clear()
@@ -234,50 +336,20 @@ class RemoteAccessibilityService : AccessibilityService() {
             else -> {}
         }
 
-        // Broadcast optional custom key intent when locked to a specific app package
-        if (!prefs.isGlobalTarget()) {
-            val keyIntent = Intent("shree.remote.sim.ACTION_REMOTE_KEY").apply {
-                setPackage(prefs.targetPackage)
-                putExtra("remote_action", action.name)
-            }
-            sendBroadcast(keyIntent)
-        }
-
-        // Engine 1: Real hardware KeyEvent injection via TV Remote IME (exits touch mode!)
-        val keyCode = when (action) {
-            GlossyRemoteOverlay.RemoteAction.UP -> KeyEvent.KEYCODE_DPAD_UP
-            GlossyRemoteOverlay.RemoteAction.DOWN -> KeyEvent.KEYCODE_DPAD_DOWN
-            GlossyRemoteOverlay.RemoteAction.LEFT -> KeyEvent.KEYCODE_DPAD_LEFT
-            GlossyRemoteOverlay.RemoteAction.RIGHT -> KeyEvent.KEYCODE_DPAD_RIGHT
-            GlossyRemoteOverlay.RemoteAction.OK -> KeyEvent.KEYCODE_DPAD_CENTER
-            GlossyRemoteOverlay.RemoteAction.LONG_OK -> KeyEvent.KEYCODE_DPAD_CENTER
-            GlossyRemoteOverlay.RemoteAction.MENU -> KeyEvent.KEYCODE_MENU
-            else -> 0
-        }
-
-        if (keyCode != 0 && RemoteInputMethodService.injectKeyEvent(
-                keyCode,
-                longPress = (action == GlossyRemoteOverlay.RemoteAction.LONG_OK)
-            )
-        ) {
+        if (keyCode != 0 && RemoteInputMethodService.injectKeyEvent(keyCode, longPress = longPress)) {
             focusRing.clear()
             overlay.refreshEngineBadge()
             return
         }
 
-        // Engine 2: Accessibility spatial focus + auto-scroll + visual ring + gesture tap fallback
         overlay.refreshEngineBadge()
         val root = findTargetRootNode() ?: return
         val focused = findCurrentFocusedNode(root)
 
         when (action) {
-            GlossyRemoteOverlay.RemoteAction.OK -> {
-                clickOrTapNode(focused)
-            }
+            GlossyRemoteOverlay.RemoteAction.OK -> clickOrTapNode(focused)
             GlossyRemoteOverlay.RemoteAction.LONG_OK,
-            GlossyRemoteOverlay.RemoteAction.MENU -> {
-                longClickOrTapNode(focused)
-            }
+            GlossyRemoteOverlay.RemoteAction.MENU -> longClickOrTapNode(focused)
             GlossyRemoteOverlay.RemoteAction.LEFT -> moveSpatialFocus(root, focused, View.FOCUS_LEFT, allowScrollRetry = true)
             GlossyRemoteOverlay.RemoteAction.RIGHT -> moveSpatialFocus(root, focused, View.FOCUS_RIGHT, allowScrollRetry = true)
             GlossyRemoteOverlay.RemoteAction.UP -> moveSpatialFocus(root, focused, View.FOCUS_UP, allowScrollRetry = true)
@@ -435,7 +507,6 @@ class RemoteAccessibilityService : AccessibilityService() {
                 aligned = overlap > 0
             }
 
-            // Strongly prefer aligned elements in the same row/column before jumping across lanes.
             val crossWeight = if (aligned) 1.2f else 3.2f
             val alignPenalty = if (aligned) 0f else 180f
             val score = primaryDist + (crossDist * crossWeight) + alignPenalty
@@ -526,7 +597,6 @@ class RemoteAccessibilityService : AccessibilityService() {
         traverseInteractive(root, raw)
         if (raw.isEmpty()) return emptyList()
 
-        // Deduplicate nodes with identical bounds (keep the first actionable node per rect)
         val result = ArrayList<AccessibilityNodeInfo>(raw.size)
         val seenBounds = HashSet<String>()
         for ((node, rect) in raw) {

@@ -23,10 +23,14 @@ class RemoteInputMethodService : InputMethodService() {
         @Volatile
         private var activeInstance: RemoteInputMethodService? = null
 
-        fun isInjectorBound(): Boolean = activeInstance?.currentInputConnection != null
+        fun isInjectorBound(): Boolean {
+            val ime = activeInstance ?: return false
+            return isImeSelected(ime) && ime.currentInputConnection != null
+        }
 
         fun injectKeyEvent(keyCode: Int, longPress: Boolean = false): Boolean {
             val ime = activeInstance ?: return false
+            if (!isImeSelected(ime)) return false
             val ic = ime.currentInputConnection ?: return false
             val now = SystemClock.uptimeMillis()
             return try {
@@ -36,7 +40,7 @@ class RemoteInputMethodService : InputMethodService() {
                     now, now, KeyEvent.ACTION_DOWN, keyCode,
                     0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0
                 )
-                val okDown = ic.sendKeyEvent(down)
+                ic.sendKeyEvent(down)
                 if (longPress) {
                     val hold = KeyEvent(
                         now, now + 450, KeyEvent.ACTION_DOWN, keyCode,
@@ -49,8 +53,10 @@ class RemoteInputMethodService : InputMethodService() {
                     now, upTime, KeyEvent.ACTION_UP, keyCode,
                     0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0
                 )
-                val okUp = ic.sendKeyEvent(up)
-                okDown || okUp
+                ic.sendKeyEvent(up)
+                // BaseInputConnection.sendKeyEvent dispatches via IMM.dispatchKeyEventFromInputMethod
+                // and returns false by AOSP design; returning true avoids double-triggering Engine 2.
+                true
             } catch (_: Exception) {
                 false
             }

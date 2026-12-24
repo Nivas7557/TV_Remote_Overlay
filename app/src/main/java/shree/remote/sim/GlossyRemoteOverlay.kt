@@ -1,6 +1,7 @@
 package shree.remote.sim
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -29,10 +30,12 @@ class GlossyRemoteOverlay(
     private val ctx: Context,
     private val prefs: RemotePrefs,
     private val onAction: (RemoteAction) -> Unit,
+    private val onTextInput: (String) -> Unit,
     private val onToggleMode: () -> Unit,
+    private val onToggleQwerty: () -> Unit,
     private val onToggleCollapse: () -> Unit,
     private val onHideOverlay: () -> Unit,
-    private val isHardwareKeyEngineActive: () -> Boolean
+    private val getEngineBadgeLabel: () -> Pair<String, Int>
 ) {
     enum class RemoteAction { UP, DOWN, LEFT, RIGHT, OK, LONG_OK, BACK, HOME, MENU, PLAY_PAUSE }
 
@@ -54,12 +57,12 @@ class GlossyRemoteOverlay(
 
     fun refreshEngineBadge() {
         val badge = engineBadgeView ?: return
-        val keyMode = isHardwareKeyEngineActive()
-        badge.text = if (keyMode) "KEY" else "A11Y"
-        badge.setTextColor(if (keyMode) Color.rgb(110, 255, 180) else Color.rgb(120, 225, 255))
+        val (label, accentColor) = getEngineBadgeLabel()
+        badge.text = label
+        badge.setTextColor(accentColor)
         (badge.background as? GradientDrawable)?.apply {
-            setColor(if (keyMode) Color.rgb(18, 68, 52) else Color.rgb(24, 52, 92))
-            setStroke(dp(1), if (keyMode) Color.rgb(88, 245, 165) else Color.rgb(92, 205, 255))
+            setColor(Color.argb(65, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)))
+            setStroke(dp(1), accentColor)
         }
     }
 
@@ -87,7 +90,11 @@ class GlossyRemoteOverlay(
             y = prefs.overlayY.coerceIn(0, (screenH - dp(80)).coerceAtLeast(0))
         }
 
-        val container = if (prefs.overlayCollapsed) buildCollapsedPill() else buildGlossyShell()
+        val container = when {
+            prefs.overlayCollapsed -> buildCollapsedPill()
+            prefs.overlayExpandedQwerty -> buildExpandedQwertyShell()
+            else -> buildCompactRemoteShell()
+        }
         params = lp
         rootView = container
         try {
@@ -135,6 +142,107 @@ class GlossyRemoteOverlay(
         onAction(action)
     }
 
+    private fun dispatchTextWithFeedback(view: View, text: String) {
+        if (prefs.hapticFeedback) {
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+        onTextInput(text)
+    }
+
+    private fun createGlossyShellContainer(padH: Int, padV: Int): LinearLayout {
+        return object : LinearLayout(ctx) {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+            private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+            private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+            private val rect = RectF()
+            private val sheenRect = RectF()
+
+            override fun onDraw(canvas: Canvas) {
+                val w = width.toFloat()
+                val h = height.toFloat()
+                if (w <= 0f || h <= 0f) return
+                val stroke = dpF(2f)
+                val half = stroke / 2f
+                val r = dpF(20f)
+
+                rect.set(half, half, w - half, h - half)
+                fillPaint.shader = LinearGradient(
+                    0f, 0f, w * 0.4f, h,
+                    intArrayOf(Color.rgb(24, 34, 68), Color.rgb(12, 17, 36)),
+                    null, Shader.TileMode.CLAMP
+                )
+                canvas.drawRoundRect(rect, r, r, fillPaint)
+
+                sheenRect.set(stroke, stroke, w - stroke, h * 0.30f)
+                sheenPaint.shader = LinearGradient(
+                    0f, 0f, 0f, h * 0.30f,
+                    intArrayOf(Color.argb(80, 255, 255, 255), Color.TRANSPARENT),
+                    null, Shader.TileMode.CLAMP
+                )
+                canvas.drawRoundRect(sheenRect, r, r, sheenPaint)
+
+                rimPaint.strokeWidth = stroke
+                rimPaint.shader = LinearGradient(
+                    0f, 0f, w, h,
+                    intArrayOf(Color.WHITE, Color.rgb(72, 198, 255), Color.rgb(168, 92, 255), Color.WHITE),
+                    null, Shader.TileMode.CLAMP
+                )
+                canvas.drawRoundRect(rect, r, r, rimPaint)
+                super.onDraw(canvas)
+            }
+        }.apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setWillNotDraw(false)
+            alpha = prefs.overlayOpacity / 100f
+            setPadding(dp(padH), dp(padV), dp(padH), dp(padV))
+        }
+    }
+
+    private fun buildTopHandle(showModeChip: Boolean, qwertyIcon: String): View {
+        val topHandle = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(6))
+        }
+
+        val dragGrip = TextView(ctx).apply {
+            text = "⋮⋮"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(185, 220, 255))
+            setPadding(dp(4), dp(2), dp(5), dp(2))
+        }
+
+        val engineBadge = TextView(ctx).apply {
+            textSize = 8.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(6), dp(3), dp(6), dp(3))
+            background = GradientDrawable().apply { cornerRadius = dpF(8f) }
+        }
+        engineBadgeView = engineBadge
+        refreshEngineBadge()
+
+        val qwertyChip = makeGlossyChip(qwertyIcon, accent = prefs.overlayExpandedQwerty) { onToggleQwerty() }
+        val minChip = makeGlossyChip("—", accent = false) { onToggleCollapse() }
+        val closeChip = makeGlossyChip("✕", accent = false) { onHideOverlay() }
+
+        topHandle.addView(dragGrip, LinearLayout.LayoutParams(-2, -2))
+        topHandle.addView(engineBadge, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(4) })
+        topHandle.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
+        if (showModeChip) {
+            val isGesture = prefs.overlayMode == RemotePrefs.MODE_GESTURE
+            val modeBadge = makeGlossyChip(if (isGesture) "Swipe" else "D-Pad", accent = true) { onToggleMode() }
+            topHandle.addView(modeBadge, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(4) })
+        }
+        topHandle.addView(qwertyChip, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(4) })
+        topHandle.addView(minChip, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(4) })
+        topHandle.addView(closeChip, LinearLayout.LayoutParams(-2, -2))
+
+        attachDragListener(topHandle)
+        return topHandle
+    }
+
     private fun buildCollapsedPill(): View {
         engineBadgeView = null
         val pill = TextView(ctx).apply {
@@ -157,108 +265,23 @@ class GlossyRemoteOverlay(
         return pill
     }
 
-    private fun buildGlossyShell(): View {
-        val shell = object : LinearLayout(ctx) {
-            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-            private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-            private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-            private val rect = RectF()
-            private val sheenRect = RectF()
+    private fun buildCompactRemoteShell(): View {
+        val isLandscape = ctx.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val shell = createGlossyShellContainer(padH = 10, padV = 8)
+        shell.addView(buildTopHandle(showModeChip = true, qwertyIcon = "⌨"), LinearLayout.LayoutParams(-1, -2))
 
-            override fun onDraw(canvas: Canvas) {
-                val w = width.toFloat()
-                val h = height.toFloat()
-                if (w <= 0f || h <= 0f) return
-                val stroke = dpF(2f)
-                val half = stroke / 2f
-                val r = dpF(22f)
-
-                rect.set(half, half, w - half, h - half)
-                fillPaint.shader = LinearGradient(
-                    0f, 0f, w * 0.4f, h,
-                    intArrayOf(Color.rgb(24, 34, 68), Color.rgb(12, 17, 36)),
-                    null, Shader.TileMode.CLAMP
-                )
-                canvas.drawRoundRect(rect, r, r, fillPaint)
-
-                sheenRect.set(stroke, stroke, w - stroke, h * 0.34f)
-                sheenPaint.shader = LinearGradient(
-                    0f, 0f, 0f, h * 0.34f,
-                    intArrayOf(Color.argb(85, 255, 255, 255), Color.TRANSPARENT),
-                    null, Shader.TileMode.CLAMP
-                )
-                canvas.drawRoundRect(sheenRect, r, r, sheenPaint)
-
-                rimPaint.strokeWidth = stroke
-                rimPaint.shader = LinearGradient(
-                    0f, 0f, w, h,
-                    intArrayOf(Color.WHITE, Color.rgb(72, 198, 255), Color.rgb(168, 92, 255), Color.WHITE),
-                    null, Shader.TileMode.CLAMP
-                )
-                canvas.drawRoundRect(rect, r, r, rimPaint)
-                super.onDraw(canvas)
-            }
-        }.apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setWillNotDraw(false)
-            alpha = prefs.overlayOpacity / 100f
-            setPadding(dp(10), dp(8), dp(10), dp(10))
-        }
-
-        val topHandle = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(2), dp(2), dp(8))
-        }
-
-        val dragGrip = TextView(ctx).apply {
-            text = "⋮⋮"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(185, 220, 255))
-            setPadding(dp(4), dp(2), dp(6), dp(2))
-        }
-
-        val engineBadge = TextView(ctx).apply {
-            textSize = 9f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(6), dp(3), dp(6), dp(3))
-            background = GradientDrawable().apply {
-                cornerRadius = dpF(8f)
-            }
-        }
-        engineBadgeView = engineBadge
-        refreshEngineBadge()
-
-        val isGesture = prefs.overlayMode == RemotePrefs.MODE_GESTURE
-        val modeBadge = makeGlossyChip(if (isGesture) "Swipe" else "D-Pad", accent = true) { onToggleMode() }
-        val minChip = makeGlossyChip("—", accent = false) { onToggleCollapse() }
-        val closeChip = makeGlossyChip("✕", accent = false) { onHideOverlay() }
-
-        topHandle.addView(dragGrip, LinearLayout.LayoutParams(-2, -2))
-        topHandle.addView(engineBadge, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(4) })
-        topHandle.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
-        topHandle.addView(modeBadge, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(4) })
-        topHandle.addView(minChip, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(4) })
-        topHandle.addView(closeChip, LinearLayout.LayoutParams(-2, -2))
-
-        attachDragListener(topHandle)
-        shell.addView(topHandle, LinearLayout.LayoutParams(-1, -2))
-
-        if (isGesture) {
+        if (prefs.overlayMode == RemotePrefs.MODE_GESTURE) {
             shell.addView(buildGlossyGesturePad())
         } else {
-            shell.addView(buildGlossyDpadButtons())
+            shell.addView(buildGlossyDpadButtons(isLandscape))
         }
 
-        // Bottom TV utility bar: Back, Home, Menu, Play/Pause
         val utilRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        val utilW = dp(41)
-        val utilH = dp(36)
+        val utilW = dp(if (isLandscape) 37 else 41)
+        val utilH = dp(if (isLandscape) 32 else 36)
         val utilGap = dp(5)
 
         val backBtn = makeGlossyKey("‹", primary = false) { dispatchActionWithFeedback(it, RemoteAction.BACK) }
@@ -271,17 +294,94 @@ class GlossyRemoteOverlay(
         utilRow.addView(menuBtn, LinearLayout.LayoutParams(utilW, utilH).apply { rightMargin = utilGap })
         utilRow.addView(playBtn, LinearLayout.LayoutParams(utilW, utilH))
 
-        shell.addView(utilRow, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) })
+        shell.addView(utilRow, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(if (isLandscape) 6 else 8) })
         return shell
     }
 
-    private fun buildGlossyDpadButtons(): View {
+    private fun buildExpandedQwertyShell(): View {
+        val dm = ctx.resources.displayMetrics
+        val isLandscape = ctx.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val maxTotalW = (dm.widthPixels - dp(16)).coerceAtMost(dp(if (isLandscape) 420 else 340))
+        val keyGap = dp(2)
+        val innerW = maxTotalW - dp(16)
+        val keyW = ((innerW - keyGap * 9) / 10).coerceIn(dp(24), dp(38))
+        val keyH = dp(if (isLandscape) 28 else 32)
+        val rowGap = dp(if (isLandscape) 3 else 4)
+
+        val shell = createGlossyShellContainer(padH = 8, padV = 6)
+        shell.addView(buildTopHandle(showModeChip = false, qwertyIcon = "▾ D-Pad"), LinearLayout.LayoutParams(-1, -2))
+
+        val rows = listOf(
+            listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
+            listOf("Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"),
+            listOf("A", "S", "D", "F", "G", "H", "J", "K", "L"),
+            listOf("Z", "X", "C", "V", "B", "N", "M", "⌫")
+        )
+
+        rows.forEachIndexed { idx, keys ->
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            keys.forEachIndexed { kIdx, label ->
+                val isDel = label == "⌫"
+                val w = if (isDel) (keyW * 1.4f).toInt() else keyW
+                val btn = makeQwertyKey(label, accent = isDel) { v ->
+                    dispatchTextWithFeedback(v, if (isDel) "\b" else label.lowercase())
+                }
+                row.addView(btn, LinearLayout.LayoutParams(w, keyH).apply {
+                    if (kIdx < keys.lastIndex) rightMargin = keyGap
+                })
+            }
+            shell.addView(row, LinearLayout.LayoutParams(-2, -2).apply {
+                bottomMargin = rowGap
+                if (idx == 0) topMargin = dp(2)
+            })
+        }
+
+        // Bottom row: Space, Enter, Mini D-Pad Arrows, OK, Back
+        val bottomRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val spaceW = (keyW * 2.2f).toInt()
+        val navBtnW = keyW
+
+        val spaceBtn = makeQwertyKey("SPACE", accent = false) { dispatchTextWithFeedback(it, " ") }
+        val enterBtn = makeQwertyKey("↵", accent = true) { dispatchTextWithFeedback(it, "\n") }
+        val leftBtn = makeRepeatableSmallKey("◀", RemoteAction.LEFT)
+        val upBtn = makeRepeatableSmallKey("▲", RemoteAction.UP)
+        val downBtn = makeRepeatableSmallKey("▼", RemoteAction.DOWN)
+        val rightBtn = makeRepeatableSmallKey("▶", RemoteAction.RIGHT)
+        val okBtn = makeQwertyKey("OK", accent = true) { dispatchActionWithFeedback(it, RemoteAction.OK) }
+        val backBtn = makeQwertyKey("‹", accent = false) { dispatchActionWithFeedback(it, RemoteAction.BACK) }
+
+        val items = listOf(
+            spaceBtn to spaceW,
+            enterBtn to navBtnW,
+            leftBtn to navBtnW,
+            upBtn to navBtnW,
+            downBtn to navBtnW,
+            rightBtn to navBtnW,
+            okBtn to (navBtnW * 1.15f).toInt(),
+            backBtn to navBtnW
+        )
+        items.forEachIndexed { idx, (view, w) ->
+            bottomRow.addView(view, LinearLayout.LayoutParams(w, keyH).apply {
+                if (idx < items.lastIndex) rightMargin = keyGap
+            })
+        }
+        shell.addView(bottomRow, LinearLayout.LayoutParams(-2, -2))
+        return shell
+    }
+
+    private fun buildGlossyDpadButtons(isLandscape: Boolean): View {
         val box = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
         }
-        val btnSize = dp(48)
-        val gap = dp(6)
+        val btnSize = dp(if (isLandscape) 42 else 48)
+        val gap = dp(if (isLandscape) 5 else 6)
 
         val upBtn = makeRepeatableDpadKey("▲", RemoteAction.UP)
         box.addView(upBtn, LinearLayout.LayoutParams(btnSize, btnSize).apply { bottomMargin = gap })
@@ -311,10 +411,14 @@ class GlossyRemoteOverlay(
         return box
     }
 
-    private fun makeRepeatableDpadKey(label: String, action: RemoteAction): TextView {
-        val view = makeGlossyKey(label, primary = false) { }
-        var repeatRunnable: Runnable? = null
+    private fun makeRepeatableDpadKey(label: String, action: RemoteAction): TextView =
+        attachRepeatTouch(makeGlossyKey(label, primary = false) { }, action)
 
+    private fun makeRepeatableSmallKey(label: String, action: RemoteAction): TextView =
+        attachRepeatTouch(makeQwertyKey(label, accent = false) { }, action)
+
+    private fun attachRepeatTouch(view: TextView, action: RemoteAction): TextView {
+        var repeatRunnable: Runnable? = null
         view.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -413,7 +517,7 @@ class GlossyRemoteOverlay(
     private fun makeGlossyKey(label: String, primary: Boolean, onClick: (View) -> Unit): TextView =
         TextView(ctx).apply {
             text = label
-            textSize = if (primary) 13f else 13f
+            textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
@@ -428,13 +532,31 @@ class GlossyRemoteOverlay(
             setOnClickListener { onClick(it) }
         }
 
+    private fun makeQwertyKey(label: String, accent: Boolean, onClick: (View) -> Unit): TextView =
+        TextView(ctx).apply {
+            text = label
+            textSize = if (label.length > 2) 9f else 11f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                if (accent) intArrayOf(Color.rgb(54, 134, 240), Color.rgb(30, 82, 190))
+                else intArrayOf(Color.rgb(40, 56, 102), Color.rgb(22, 32, 64))
+            ).apply {
+                cornerRadius = dpF(7f)
+                setStroke(dp(1), Color.argb(120, 165, 210, 255))
+            }
+            setOnClickListener { onClick(it) }
+        }
+
     private fun makeGlossyChip(label: String, accent: Boolean, onClick: () -> Unit): TextView =
         TextView(ctx).apply {
             text = label
-            textSize = 10f
+            textSize = 9.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(7), dp(4), dp(7), dp(4))
             background = GradientDrawable().apply {
                 setColor(if (accent) Color.rgb(48, 132, 238) else Color.rgb(58, 42, 76))
                 cornerRadius = dpF(10f)
