@@ -946,31 +946,18 @@ class MainActivity : Activity() {
         inputRow.addView(wifiPairInput, LinearLayout.LayoutParams(0, -2, 0.85f))
         card.addView(inputRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
 
-        val saveWifiInputs = {
-            var rawHost = wifiHostInput.text.toString().trim()
-            var portVal = wifiPortInput.text.toString().toIntOrNull() ?: RemotePrefs.DEFAULT_WIFI_PORT
-            if (rawHost.contains(":")) {
-                val parts = rawHost.split(":", limit = 2)
-                rawHost = parts[0].trim()
-                parts.getOrNull(1)?.toIntOrNull()?.let { parsedPort ->
-                    portVal = parsedPort
-                    wifiHostInput.setText(rawHost)
-                    wifiPortInput.setText(parsedPort.toString())
-                }
-            }
-            prefs.wifiHost = rawHost
-            prefs.wifiPort = portVal
-            prefs.wifiPairCode = wifiPairInput.text.toString().trim()
-        }
-
         val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnRow.addView(makeActionPill("Connect Wi-Fi", true, RemotePrefs.ENGINE_WIFI) {
+        btnRow.addView(makeActionPill("Connect", true, RemotePrefs.ENGINE_WIFI) {
             saveWifiInputs()
             RemoteTransportManager.connectWifi(prefs.wifiHost, prefs.wifiPort, prefs.wifiPairCode)
-        }, LinearLayout.LayoutParams(0, -2, 1.3f).apply { rightMargin = dp(6) })
+        }, LinearLayout.LayoutParams(0, -2, 1.0f).apply { rightMargin = dp(4) })
+        btnRow.addView(makeActionPill("🔍 Scan", false) {
+            saveWifiInputs()
+            showScanWifiTvDialog()
+        }, LinearLayout.LayoutParams(0, -2, 0.9f).apply { rightMargin = dp(4) })
         btnRow.addView(makeActionPill("TV Code", false) {
             showTvBridgeCodeDialog()
-        }, LinearLayout.LayoutParams(0, -2, 0.8f))
+        }, LinearLayout.LayoutParams(0, -2, 0.9f))
         card.addView(btnRow)
 
         box.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
@@ -1275,6 +1262,62 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("Close", null)
             .show()
+    }
+
+    private fun showScanWifiTvDialog() {
+        val progressDialog = AlertDialog.Builder(this)
+            .setTitle("Scanning Local Wi-Fi...")
+            .setMessage("Searching for active TVs on your Wi-Fi network (ports 6464, 5555, 8008)...")
+            .setCancelable(false)
+            .create()
+
+        val foundList = mutableListOf<Pair<String, Int>>()
+        progressDialog.show()
+
+        RemoteTransportManager.scanLocalTvNetwork(this,
+            onDeviceFound = { host, port ->
+                foundList.add(host to port)
+            },
+            onScanFinished = { _ ->
+                runOnUiThread {
+                    if (progressDialog.isShowing) progressDialog.dismiss()
+                    if (foundList.isEmpty()) {
+                        Toast.makeText(this, "No TVs found on local Wi-Fi. Enter IP manually or check connection.", Toast.LENGTH_LONG).show()
+                    } else {
+                        val items = foundList.map { "📺 TV at ${it.first}:${it.second}" }.toTypedArray()
+                        AlertDialog.Builder(this)
+                            .setTitle("Discovered TVs (${foundList.size})")
+                            .setItems(items) { _, which ->
+                                val selected = foundList[which]
+                                wifiHostInput.setText(selected.first)
+                                wifiPortInput.setText(selected.second.toString())
+                                saveWifiInputs()
+                                RemoteTransportManager.connectWifi(selected.first, selected.second, prefs.wifiPairCode)
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }
+                }
+            }
+        )
+    }
+
+
+    private fun saveWifiInputs() {
+        var rawHost = wifiHostInput.text.toString().trim()
+        var portVal = wifiPortInput.text.toString().toIntOrNull() ?: RemotePrefs.DEFAULT_WIFI_PORT
+        if (rawHost.contains(":")) {
+            val parts = rawHost.split(":", limit = 2)
+            rawHost = parts[0].trim()
+            parts.getOrNull(1)?.toIntOrNull()?.let { parsedPort ->
+                portVal = parsedPort
+                wifiHostInput.setText(rawHost)
+                wifiPortInput.setText(parsedPort.toString())
+            }
+        }
+        prefs.wifiHost = rawHost
+        prefs.wifiPort = portVal
+        prefs.wifiPairCode = wifiPairInput.text.toString().trim()
     }
 
     private fun isAccessibilityEnabled(): Boolean {

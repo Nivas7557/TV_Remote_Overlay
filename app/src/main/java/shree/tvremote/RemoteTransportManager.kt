@@ -1,16 +1,21 @@
 package shree.tvremote
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
+import android.widget.EditText
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.Socket
 import java.util.concurrent.Executors
 
@@ -633,20 +638,7 @@ object TvRemoteBridge {
             clientWriters.remove(writer)
         }
     }
-
-    private fun broadcastToClients(msg: String) {
-        pool.execute {
-            clientWriters.forEach { w ->
-                try {
-                    w.write(msg)
-                    w.flush()
-                } catch (_: Exception) {
-                    clientWriters.remove(w)
-                }
-            }
-        }
-    }
-
+"""
     private fun getLocalIpv4(): String {
         return try {
             NetworkInterface.getNetworkInterfaces().toList()
@@ -654,6 +646,58 @@ object TvRemoteBridge {
                 .firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
                 ?.hostAddress ?: "0.0.0.0"
         } catch (_: Exception) { "0.0.0.0" }
+    }
+
+    fun scanLocalTvNetwork(
+        ctx: Context,
+        onDeviceFound: (String, Int) -> Unit,
+        onScanFinished: (Int) -> Unit
+    ) {
+        Thread {
+            val foundCount = java.util.concurrent.atomic.AtomicInteger(0)
+            try {
+                val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+                val ipInt = wm?.connectionInfo?.ipAddress ?: 0
+                val prefix = if (ipInt != 0) {
+                    String.format(
+                        "%d.%d.%d.",
+                        ipInt and 0xff,
+                        ipInt shr 8 and 0xff,
+                        ipInt shr 16 and 0xff
+                    )
+                } else {
+                    "192.168.1."
+                }
+
+                val commonPorts = intArrayOf(6464, 5555, 8008, 8009)
+                val pool = Executors.newFixedThreadPool(20)
+                val tasks = mutableListOf<java.util.concurrent.Future<*>>()
+
+                for (i in 1 until 255) {
+                    val p = prefix
+                    val host = "$p$i"
+                    tasks.add(pool.submit {
+                        for (port in commonPorts) {
+                            try {
+                                Socket().use { socket ->
+                                    socket.connect(InetSocketAddress(host, port), 180)
+                                    if (socket.isConnected) {
+                                        foundCount.incrementAndGet()
+                                        onDeviceFound(host, port)
+                                        return@submit
+                                    }
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    })
+                }
+                tasks.forEach { try { it.get(1500, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: Exception) {} }
+                pool.shutdownNow()
+                onScanFinished(foundCount.get())
+            } catch (e: Exception) {
+                onScanFinished(foundCount.get())
+            }
+        }.start()
     }
 
     private fun dispatchToActivity(activity: Activity, keyCode: Int, longPress: Boolean, ch: String?) {
@@ -678,5 +722,5 @@ object TvRemoteBridge {
             }
         }
     }
-}"""
 }
+
