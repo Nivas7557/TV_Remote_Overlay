@@ -162,6 +162,13 @@ object BluetoothHidController {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val btExecutor = Executors.newSingleThreadExecutor()
     private val txCounter = AtomicInteger(0)
+    private val txFailCounter = AtomicInteger(0)
+    private val mouseTxOkCounter = AtomicInteger(0)
+    private val mouseTxFailCounter = AtomicInteger(0)
+    private val pendingMouseX = AtomicInteger(0)
+    private val pendingMouseY = AtomicInteger(0)
+    private val pendingMouseW = AtomicInteger(0)
+    private val mouseFlushScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
 
     @Volatile
     private var appContext: Context? = null
@@ -203,8 +210,21 @@ object BluetoothHidController {
     var connectedTvAddress: String = ""
         private set
 
+    @Volatile
+    var lastMouseError: String = ""
+        private set
+
     val txPacketCount: Int
         get() = txCounter.get()
+
+    val txFailCount: Int
+        get() = txFailCounter.get()
+
+    val mouseTxOkCount: Int
+        get() = mouseTxOkCounter.get()
+
+    val mouseTxFailCount: Int
+        get() = mouseTxFailCounter.get()
 
     @Volatile
     private var pendingConnectAddress: String? = null
@@ -380,6 +400,13 @@ object BluetoothHidController {
             lastFailureNeedsRepair = false
             autoRetryCount = 0
             txCounter.set(0)
+            txFailCounter.set(0)
+            mouseTxOkCounter.set(0)
+            mouseTxFailCounter.set(0)
+            pendingMouseX.set(0)
+            pendingMouseY.set(0)
+            pendingMouseW.set(0)
+            lastMouseError = ""
             val oldHid = hidDevice
             if (oldHid != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 try { oldHid.unregisterApp() } catch (_: Exception) {}
@@ -791,49 +818,156 @@ object BluetoothHidController {
 
     /**
      * Real Bluetooth HID Air Mouse movement (Report ID 3).
-     * Automatically splits large deltas into smooth <= 127px HID reports.
+     * Coalesces rapid touch events (~60Hz) and splits large deltas into <= 127px reports
+     * so L2CAP buffers never overflow. Checks actual sendReport() return value.
      */
     @SuppressLint("MissingPermission")
     fun sendMouseMove(dx: Int, dy: Int, wheel: Int = 0): Boolean {
-        if (!isSupported() || !isConnected()) return false
+        if (!isSupported()) return false
+        if (!isConnected()) {
+            lastMouseError = "BT HID not connected"
+            return false
+        }
         if (dx == 0 && dy == 0 && wheel == 0) return false
-        val hid = hidDevice ?: return false
-        val dev = connectedDevice ?: return false
+        pendingMouseX.addAndGet(dx)
+        pendingMouseY.addAndGet(dy)
+        pendingMouseW.addAndGet(wheel)
+        if (mouseFlushScheduled.compareAndSet(false, true)) {
+            mainHandler.postDelayed({ flushPendingMouseReports() }, 14L)
+        }
+        return true
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun flushPendingMouseReports() {
+        mouseFlushScheduled.set(false)
+        var remX = pendingMouseX.getAndSet(0)
+        var remY = pendingMouseY.getAndSet(0)
+        var remW = pendingMouseW.getAndSet(0)
+        if (remX == 0 && remY == 0 && remW == 0) return
+        val hid = hidDevice ?: return
+        val dev = connectedDevice ?: return
         btExecutor.execute {
             try {
-                var remX = dx
-                var remY = dy
-                var remW = wheel
                 var steps = 0
+                var anyFail = false
                 while ((remX != 0 || remY != 0 || remW != 0) && steps < 6) {
                     val sx = remX.coerceIn(-127, 127)
                     val sy = remY.coerceIn(-127, 127)
                     val sw = remW.coerceIn(-127, 127)
                     val report = byteArrayOf(0x00, sx.toByte(), sy.toByte(), sw.toByte())
-                    hid.sendReport(dev, REPORT_ID_MOUSE, report)
-                    txCounter.incrementAndGet()
+                    val ok = hid.sendReport(dev, REPORT_ID_MOUSE, report)
+                    if (ok) {
+                        txCounter.incrementAndGet()
+                        mouseTxOkCounter.incrementAndGet()
+                        if (lastMouseError.isNotEmpty()) lastMouseError = ""
+                    } else {
+                        txFailCounter.incrementAndGet()
+                        mouseTxFailCounter.incrementAndGet()
+                        lastMouseError = "TV rejected Mouse report (Forget & re-pair TV)"
+                        anyFail = true
+                    }
                     remX -= sx
                     remY -= sy
                     remW -= sw
                     steps++
                 }
-            } catch (_: Exception) {}
+                if (anyFail || mouseTxOkCounter.get() == 1 || mouseTxOkCounter.get() % 20 == 0) {
+                    mainHandler.post { onStatusChange?.invoke() }
+                }
+            } catch (e: Exception) {
+                txFailCounter.incrementAndGet()
+                mouseTxFailCounter.incrementAndGet()
+                lastMouseError = e.message ?: "Mouse send failed"
+                mainHandler.post { onStatusChange?.invoke() }
+            }
+        }
+    }
+
+    /**
+     * Sends a visible diamond cursor nudge (+45, +45, -45, -45) over Report ID 3
+     * to verify whether the TV displays the mouse pointer (helps detect stale SDP caches).
+     */
+    @SuppressLint("MissingPermission")
+    fun sendMouseTestNudge(): Boolean {
+        if (!isSupported()) return false
+        if (!isConnected()) {
+            lastMouseError = "BT HID not connected"
+            mainHandler.post { onStatusChange?.invoke() }
+            return false
+        }
+        val hid = hidDevice ?: return false
+        val dev = connectedDevice ?: return false
+        btExecutor.execute {
+            val steps = arrayOf(
+                byteArrayOf(0x00, 48, 0, 0),
+                byteArrayOf(0x00, 0, 48, 0),
+                byteArrayOf(0x00, (-48).toByte(), 0, 0),
+                byteArrayOf(0x00, 0, (-48).toByte(), 0)
+            )
+            var okCount = 0
+            try {
+                for (rep in steps) {
+                    val ok = hid.sendReport(dev, REPORT_ID_MOUSE, rep)
+                    if (ok) {
+                        okCount++
+                        txCounter.incrementAndGet()
+                        mouseTxOkCounter.incrementAndGet()
+                    } else {
+                        txFailCounter.incrementAndGet()
+                        mouseTxFailCounter.incrementAndGet()
+                    }
+                    Thread.sleep(65L)
+                }
+                lastMouseError = if (okCount == 0) {
+                    "TV rejected Mouse ID 3 — Forget & re-pair TV"
+                } else {
+                    ""
+                }
+            } catch (e: Exception) {
+                txFailCounter.incrementAndGet()
+                mouseTxFailCounter.incrementAndGet()
+                lastMouseError = e.message ?: "Mouse test failed"
+            }
+            mainHandler.post { onStatusChange?.invoke() }
         }
         return true
     }
 
     @SuppressLint("MissingPermission")
     fun sendMouseClick(buttonMask: Byte = MOUSE_BTN_LEFT): Boolean {
-        if (!isSupported() || !isConnected()) return false
+        if (!isSupported()) return false
+        if (!isConnected()) {
+            val ctx = appContext
+            if (ctx != null && !userRequestedDisconnect && !lastFailureNeedsRepair && activeConnectAddress.isNotBlank()) {
+                if (RemotePrefs(ctx).autoReconnectHid) ensureRegistered(ctx, activeConnectAddress)
+            }
+            lastMouseError = "BT HID not connected"
+            mainHandler.post { onStatusChange?.invoke() }
+            return false
+        }
         val hid = hidDevice ?: return false
         val dev = connectedDevice ?: return false
         btExecutor.execute {
             try {
-                hid.sendReport(dev, REPORT_ID_MOUSE, byteArrayOf(buttonMask, 0x00, 0x00, 0x00))
-                txCounter.incrementAndGet()
-                Thread.sleep(32L)
+                val okDown = hid.sendReport(dev, REPORT_ID_MOUSE, byteArrayOf(buttonMask, 0x00, 0x00, 0x00))
+                if (okDown) {
+                    txCounter.incrementAndGet()
+                    mouseTxOkCounter.incrementAndGet()
+                    lastMouseError = ""
+                } else {
+                    txFailCounter.incrementAndGet()
+                    mouseTxFailCounter.incrementAndGet()
+                    lastMouseError = "TV rejected Mouse click (Forget & re-pair TV)"
+                }
+                Thread.sleep(36L)
                 hid.sendReport(dev, REPORT_ID_MOUSE, byteArrayOf(0x00, 0x00, 0x00, 0x00))
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                txFailCounter.incrementAndGet()
+                mouseTxFailCounter.incrementAndGet()
+                lastMouseError = e.message ?: "Click send failed"
+            }
+            mainHandler.post { onStatusChange?.invoke() }
         }
         return true
     }
@@ -846,11 +980,13 @@ object BluetoothHidController {
         btExecutor.execute {
             try {
                 val down = byteArrayOf(modifier, 0x00, usage, 0x00, 0x00, 0x00, 0x00, 0x00)
-                hid.sendReport(dev, REPORT_ID_KEYBOARD, down)
-                txCounter.incrementAndGet()
+                if (hid.sendReport(dev, REPORT_ID_KEYBOARD, down)) txCounter.incrementAndGet()
+                else txFailCounter.incrementAndGet()
                 Thread.sleep(holdMs)
                 hid.sendReport(dev, REPORT_ID_KEYBOARD, ByteArray(8))
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+                txFailCounter.incrementAndGet()
+            }
         }
     }
 
@@ -863,11 +999,13 @@ object BluetoothHidController {
             try {
                 val lo = (mask and 0xFF).toByte()
                 val hi = ((mask ushr 8) and 0xFF).toByte()
-                hid.sendReport(dev, REPORT_ID_CONSUMER, byteArrayOf(lo, hi))
-                txCounter.incrementAndGet()
+                if (hid.sendReport(dev, REPORT_ID_CONSUMER, byteArrayOf(lo, hi))) txCounter.incrementAndGet()
+                else txFailCounter.incrementAndGet()
                 Thread.sleep(holdMs)
                 hid.sendReport(dev, REPORT_ID_CONSUMER, byteArrayOf(0x00, 0x00))
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+                txFailCounter.incrementAndGet()
+            }
         }
     }
 

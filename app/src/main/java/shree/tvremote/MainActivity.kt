@@ -1350,17 +1350,25 @@ class MainActivity : Activity() {
         hidDeviceTv.text = if (prefs.hidDeviceName.isNotBlank()) "Paired TV: ${prefs.hidDeviceName}" else "No TV Selected yet"
         if (::hidCapabilitiesTv.isInitialized) {
             val tx = BluetoothHidController.txPacketCount
-            hidCapabilitiesTv.text = if (BluetoothHidController.isConnected() && tx > 0) {
-                "Keyboard + TV Keys + Air Mouse • Sent: $tx reports"
-            } else {
-                "Keyboard + 16-bit TV Keys + Air Mouse Cursor"
+            val mOk = BluetoothHidController.mouseTxOkCount
+            val mFail = BluetoothHidController.mouseTxFailCount
+            hidCapabilitiesTv.text = when {
+                BluetoothHidController.isConnected() && mFail > 0 ->
+                    "Mouse rejected ($mFail fail) • Unpair & re-pair TV for cursor"
+                BluetoothHidController.isConnected() && tx > 0 ->
+                    "Keyboard + TV + Mouse • TX:$tx (Mouse:$mOk)"
+                else ->
+                    "Keyboard + 16-bit TV Keys + Air Mouse Cursor"
             }
+            hidCapabilitiesTv.setTextColor(
+                if (mFail > 0) Color.rgb(255, 132, 148) else Color.rgb(196, 181, 253)
+            )
         }
         hidStatusTv.text = "Status: ${BluetoothHidController.status}"
         hidStatusTv.setTextColor(
             when {
                 BluetoothHidController.isConnected() -> Color.rgb(74, 240, 162)
-                BluetoothHidController.lastFailureNeedsRepair -> Color.rgb(255, 132, 148)
+                BluetoothHidController.lastFailureNeedsRepair || BluetoothHidController.mouseTxFailCount > 0 -> Color.rgb(255, 132, 148)
                 else -> Color.rgb(255, 195, 95)
             }
         )
@@ -1373,7 +1381,7 @@ class MainActivity : Activity() {
             suppressAutoReconnectSwitch = false
         }
         if (::hidFixTipCard.isInitialized) {
-            hidFixTipCard.visibility = if (BluetoothHidController.lastFailureNeedsRepair) View.VISIBLE else View.GONE
+            hidFixTipCard.visibility = if (BluetoothHidController.lastFailureNeedsRepair || BluetoothHidController.mouseTxFailCount > 0) View.VISIBLE else View.GONE
         }
 
         val pingSuffix = if (RemoteTransportManager.isWifiConnected() && RemoteTransportManager.wifiPingMs >= 0) {

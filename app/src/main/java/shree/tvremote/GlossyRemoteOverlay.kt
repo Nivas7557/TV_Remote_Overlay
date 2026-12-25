@@ -876,18 +876,47 @@ class GlossyRemoteOverlay(
             val cursorBox = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 visibility = if (currentMode == RemotePrefs.MODE_CURSOR) View.VISIBLE else View.GONE
+                var overlayAccX = 0f
+                var overlayAccY = 0f
+                var overlayLastMs = 0L
                 val pad = CursorTouchpadView(
                     ctx,
                     onCursorMove = { dx, dy ->
                         pokeIdleTimer()
                         val sens = prefs.cursorSensitivity
-                        val mdx = (dx * sens).toInt().coerceIn(-127, 127)
-                        val mdy = (dy * sens).toInt().coerceIn(-127, 127)
-                        if (mdx != 0 || mdy != 0) {
-                            when (prefs.engineMode) {
-                                RemotePrefs.ENGINE_UNIVERSAL_HID -> RemoteTransportManager.sendUniversalHidMouseMove(mdx, mdy)
-                                RemotePrefs.ENGINE_WIFI -> RemoteTransportManager.sendWifiCursor(prefs, mdx, mdy, false)
-                                else -> RemoteTransportManager.sendBroadcastCursor(ctx, prefs.targetPackage, mdx, mdy, false)
+                        when (prefs.engineMode) {
+                            RemotePrefs.ENGINE_UNIVERSAL_HID -> {
+                                val mdx = (dx * sens).toInt().coerceIn(-127, 127)
+                                val mdy = (dy * sens).toInt().coerceIn(-127, 127)
+                                if (mdx != 0 || mdy != 0) {
+                                    RemoteTransportManager.sendUniversalHidMouseMove(mdx, mdy)
+                                }
+                            }
+                            RemotePrefs.ENGINE_WIFI -> {
+                                overlayAccX += dx * sens
+                                overlayAccY += dy * sens
+                                val now = System.currentTimeMillis()
+                                if ((abs(overlayAccX) >= 34f || abs(overlayAccY) >= 34f) && now - overlayLastMs >= 95L) {
+                                    val sx = overlayAccX.toInt()
+                                    val sy = overlayAccY.toInt()
+                                    overlayAccX = 0f
+                                    overlayAccY = 0f
+                                    overlayLastMs = now
+                                    RemoteTransportManager.sendWifiCursor(prefs, sx, sy, false)
+                                }
+                            }
+                            else -> {
+                                overlayAccX += dx * sens
+                                overlayAccY += dy * sens
+                                val now = System.currentTimeMillis()
+                                if ((abs(overlayAccX) >= 24f || abs(overlayAccY) >= 24f) && now - overlayLastMs >= 65L) {
+                                    val sx = overlayAccX.toInt()
+                                    val sy = overlayAccY.toInt()
+                                    overlayAccX = 0f
+                                    overlayAccY = 0f
+                                    overlayLastMs = now
+                                    RemoteTransportManager.sendBroadcastCursor(ctx, prefs.targetPackage, sx, sy, false)
+                                }
                             }
                         }
                     },

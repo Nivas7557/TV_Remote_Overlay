@@ -334,6 +334,8 @@ object RemoteTransportManager {
         )
     }
 
+    fun sendUniversalHidMouseTestNudge(): Boolean = BluetoothHidController.sendMouseTestNudge()
+
     // --- Mode 3: Wi-Fi TV (mDNS Auto-Discovery + Hotspot Scan + Heartbeat + Auth) ---
     fun connectWifi(host: String, port: Int, pairCode: String = "", ctx: Context? = null) {
         val cleanHost = host.trim()
@@ -1058,6 +1060,9 @@ object TvRemoteBridge {
                     return@forEachLine
                 }
                 if (line.startsWith("MOUSE:")) {
+                    // NOTE: Android apps cannot draw a system-wide mouse arrow via dispatchKeyEvent.
+                    // For a true TV mouse pointer, use Universal BT HID (Report ID 3).
+                    // Here we accumulate dx/dy into clean D-Pad focus steps so Wi-Fi never spams keys.
                     val payload = line.removePrefix("MOUSE:").trim()
                     activity.runOnUiThread {
                         val code = when {
@@ -1071,6 +1076,7 @@ object TvRemoteBridge {
                                 val parts = payload.split(":")
                                 val dx = parts.getOrNull(0)?.toIntOrNull() ?: 0
                                 val dy = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                                if (abs(dx) < 24 && abs(dy) < 24) return@runOnUiThread
                                 when {
                                     abs(dx) > abs(dy) -> if (dx > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
                                     else -> if (dy > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP

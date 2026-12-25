@@ -52,6 +52,10 @@ class HandheldRemoteActivity : Activity() {
     private var dpadView: CircularDpadView? = null
     private var swipePadView: SwipeTrackpadView? = null
     private var cursorPadView: CursorTouchpadView? = null
+    private var cursorDiagTv: TextView? = null
+    private var cursorFallbackAccX = 0f
+    private var cursorFallbackAccY = 0f
+    private var cursorFallbackLastAtMs = 0L
     private var rockerRow: LinearLayout? = null
     private var shortcutsRow: LinearLayout? = null
     private lateinit var keyboardToggleBtn: TextView
@@ -334,6 +338,8 @@ class HandheldRemoteActivity : Activity() {
         dpadSlot = null
         dpadView = null
         swipePadView = null
+        cursorPadView = null
+        cursorDiagTv = null
         rockerRow = null
         shortcutsRow = null
 
@@ -496,13 +502,40 @@ class HandheldRemoteActivity : Activity() {
             val cpv = CursorTouchpadView(this@HandheldRemoteActivity,
                 onCursorMove = { dx, dy ->
                     val sens = prefs.cursorSensitivity
-                    val mdx = (dx * sens).toInt().coerceIn(-127, 127)
-                    val mdy = (dy * sens).toInt().coerceIn(-127, 127)
-                    if (mdx != 0 || mdy != 0) {
-                        when (prefs.engineMode) {
-                            RemotePrefs.ENGINE_WIFI -> RemoteTransportManager.sendWifiCursor(prefs, mdx, mdy, false)
-                            RemotePrefs.ENGINE_UNIVERSAL_HID -> RemoteTransportManager.sendUniversalHidMouseMove(mdx, mdy)
-                            else -> RemoteTransportManager.sendBroadcastCursor(this@HandheldRemoteActivity, prefs.targetPackage, mdx, mdy, false)
+                    when (prefs.engineMode) {
+                        RemotePrefs.ENGINE_UNIVERSAL_HID -> {
+                            val mdx = (dx * sens).toInt().coerceIn(-127, 127)
+                            val mdy = (dy * sens).toInt().coerceIn(-127, 127)
+                            if (mdx != 0 || mdy != 0) {
+                                RemoteTransportManager.sendUniversalHidMouseMove(mdx, mdy)
+                            }
+                        }
+                        RemotePrefs.ENGINE_WIFI -> {
+                            // Wi-Fi Bridge v2 steps D-Pad focus; accumulate so dragging feels crisp instead of spamming
+                            cursorFallbackAccX += dx * sens
+                            cursorFallbackAccY += dy * sens
+                            val now = System.currentTimeMillis()
+                            if ((abs(cursorFallbackAccX) >= 34f || abs(cursorFallbackAccY) >= 34f) && now - cursorFallbackLastAtMs >= 95L) {
+                                val sx = cursorFallbackAccX.toInt()
+                                val sy = cursorFallbackAccY.toInt()
+                                cursorFallbackAccX = 0f
+                                cursorFallbackAccY = 0f
+                                cursorFallbackLastAtMs = now
+                                RemoteTransportManager.sendWifiCursor(prefs, sx, sy, false)
+                            }
+                        }
+                        else -> {
+                            cursorFallbackAccX += dx * sens
+                            cursorFallbackAccY += dy * sens
+                            val now = System.currentTimeMillis()
+                            if ((abs(cursorFallbackAccX) >= 24f || abs(cursorFallbackAccY) >= 24f) && now - cursorFallbackLastAtMs >= 65L) {
+                                val sx = cursorFallbackAccX.toInt()
+                                val sy = cursorFallbackAccY.toInt()
+                                cursorFallbackAccX = 0f
+                                cursorFallbackAccY = 0f
+                                cursorFallbackLastAtMs = now
+                                RemoteTransportManager.sendBroadcastCursor(this@HandheldRemoteActivity, prefs.targetPackage, sx, sy, false)
+                            }
                         }
                     }
                 },
@@ -540,6 +573,28 @@ class HandheldRemoteActivity : Activity() {
                 clickRow.addView(lClick, LinearLayout.LayoutParams(0, dp(28), 1f).apply { rightMargin = dp(6) })
                 clickRow.addView(rClick, LinearLayout.LayoutParams(0, dp(28), 1f))
                 slot.addView(clickRow, LinearLayout.LayoutParams(-1, -2))
+
+                val diagRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(2), dp(4), dp(2), 0)
+                }
+                val diagTv = TextView(this).apply {
+                    applyFixedDp(this, 8.8f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                cursorDiagTv = diagTv
+                diagRow.addView(diagTv, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
+                if (prefs.engineMode == RemotePrefs.ENGINE_UNIVERSAL_HID) {
+                    val testBtn = makePillButton("Test Cursor", 8.8f, Color.rgb(52, 42, 110), Color.rgb(26, 20, 62), Color.argb(165, 167, 139, 250)) {
+                        if (prefs.hapticFeedback) it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        RemoteTransportManager.sendUniversalHidMouseTestNudge()
+                    }
+                    diagRow.addView(testBtn, LinearLayout.LayoutParams(-2, dp(24)))
+                }
+                slot.addView(diagRow, LinearLayout.LayoutParams(-1, -2))
             }
 
             bodyShell.addView(slot, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(8) })
@@ -1667,6 +1722,40 @@ class HandheldRemoteActivity : Activity() {
         } else {
             View.GONE
         }
+        cursorDiagTv?.let { tv ->
+            when (prefs.engineMode) {
+                RemotePrefs.ENGINE_UNIVERSAL_HID -> {
+                    val ok = BluetoothHidController.mouseTxOkCount
+                    val fail = BluetoothHidController.mouseTxFailCount
+                    when {
+                        !BluetoothHidController.isConnected() -> {
+                            tv.text = "BT HID disconnected — connect first"
+                            tv.setTextColor(Color.rgb(255, 195, 95))
+                        }
+                        fail > 0 -> {
+                            tv.text = "Mouse ID3 failed ($fail) — Forget & re-pair TV!"
+                            tv.setTextColor(Color.rgb(255, 132, 148))
+                        }
+                        ok > 0 -> {
+                            tv.text = "HID Mouse TX: $ok ok • No arrow? Re-pair TV"
+                            tv.setTextColor(Color.rgb(74, 240, 162))
+                        }
+                        else -> {
+                            tv.text = "Drag pad or tap Test Cursor"
+                            tv.setTextColor(Color.rgb(196, 181, 253))
+                        }
+                    }
+                }
+                RemotePrefs.ENGINE_WIFI -> {
+                    tv.text = "Wi-Fi steps D-Pad focus • Use BT HID for arrow"
+                    tv.setTextColor(Color.rgb(255, 205, 110))
+                }
+                else -> {
+                    tv.text = "Broadcast cursor deltas (Mobile Test mode)"
+                    tv.setTextColor(Color.rgb(148, 226, 195))
+                }
+            }
+        }
     }
 }
 
@@ -1677,10 +1766,32 @@ class CursorTouchpadView(
 ) : View(context) {
     private var lastX = 0f
     private var lastY = 0f
+    private var touchX = -1f
+    private var touchY = -1f
+    private var accX = 0f
+    private var accY = 0f
     private var isDragging = false
+    private var isDown = false
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private var downX = 0f
     private var downY = 0f
+    private val density = resources.displayMetrics.density
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = density * 1.5f
+    }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(185, 0, 229, 255)
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    private var lastW = 0f
+    private var lastH = 0f
 
     init {
         isClickable = true
@@ -1690,11 +1801,18 @@ class CursorTouchpadView(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
                 lastX = event.x
                 lastY = event.y
+                touchX = event.x
+                touchY = event.y
                 downX = event.x
                 downY = event.y
+                accX = 0f
+                accY = 0f
                 isDragging = false
+                isDown = true
+                invalidate()
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
@@ -1702,15 +1820,26 @@ class CursorTouchpadView(
                 val dy = event.y - lastY
                 lastX = event.x
                 lastY = event.y
+                touchX = event.x
+                touchY = event.y
                 if (hypot(event.x - downX, event.y - downY) > touchSlop) {
                     isDragging = true
                 }
-                if (dx != 0f || dy != 0f) {
-                    onCursorMove(dx, dy)
+                accX += dx
+                accY += dy
+                val emitX = accX.toInt()
+                val emitY = accY.toInt()
+                if (emitX != 0 || emitY != 0) {
+                    accX -= emitX
+                    accY -= emitY
+                    onCursorMove(emitX.toFloat(), emitY.toFloat())
                 }
+                invalidate()
                 return true
             }
             MotionEvent.ACTION_UP -> {
+                isDown = false
+                invalidate()
                 if (!isDragging || hypot(event.x - downX, event.y - downY) < touchSlop * 1.5f) {
                     onClick()
                 }
@@ -1718,6 +1847,8 @@ class CursorTouchpadView(
             }
             MotionEvent.ACTION_CANCEL -> {
                 isDragging = false
+                isDown = false
+                invalidate()
                 return true
             }
         }
@@ -1730,36 +1861,39 @@ class CursorTouchpadView(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            shader = LinearGradient(0f, 0f, w, h,
-                intArrayOf(Color.argb(45, 0, 229, 255), Color.argb(20, 167, 139, 250)),
+        if (w != lastW || h != lastH) {
+            lastW = w
+            lastH = h
+            fillPaint.shader = LinearGradient(
+                0f, 0f, w, h,
+                intArrayOf(Color.argb(50, 0, 229, 255), Color.argb(24, 167, 139, 250)),
+                null, Shader.TileMode.CLAMP
+            )
+            strokePaint.shader = LinearGradient(
+                0f, 0f, w, h,
+                intArrayOf(Color.argb(190, 0, 229, 255), Color.argb(135, 167, 139, 250)),
                 null, Shader.TileMode.CLAMP
             )
         }
-        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = resources.displayMetrics.density * 1.5f
-            shader = LinearGradient(0f, 0f, w, h,
-                intArrayOf(Color.argb(180, 0, 229, 255), Color.argb(120, 167, 139, 250)),
-                null, Shader.TileMode.CLAMP
-            )
-        }
-        val r = resources.displayMetrics.density * 20f
-        canvas.drawRoundRect(0f, 0f, w, h, r, r, paint)
+
+        val r = density * 20f
+        canvas.drawRoundRect(0f, 0f, w, h, r, r, fillPaint)
         canvas.drawRoundRect(0f, 0f, w, h, r, r, strokePaint)
 
-        val isCompact = w < resources.displayMetrics.density * 140f
-        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(175, 235, 245, 255)
-            textSize = resources.displayMetrics.density * (if (isCompact) 9.5f else 11f)
-            textAlign = Paint.Align.CENTER
-            typeface = Typeface.DEFAULT_BOLD
+        if (isDown && touchX >= 0f && touchY >= 0f) {
+            dotPaint.color = Color.argb(75, 0, 229, 255)
+            canvas.drawCircle(touchX, touchY, density * 18f, dotPaint)
+            dotPaint.color = Color.argb(215, 255, 255, 255)
+            canvas.drawCircle(touchX, touchY, density * 5f, dotPaint)
         }
+
+        val isCompact = w < density * 140f
+        textPaint.color = Color.argb(180, 235, 245, 255)
+        textPaint.textSize = density * (if (isCompact) 9.5f else 11f)
         canvas.drawText(if (isCompact) "CURSOR PAD" else "AIR MOUSE / CURSOR PAD", w / 2f, h / 2f, textPaint)
-        textPaint.color = Color.argb(120, 210, 230, 255)
-        textPaint.textSize = resources.displayMetrics.density * (if (isCompact) 7.5f else 9f)
-        canvas.drawText("Drag = Move • Tap = Click", w / 2f, h / 2f + resources.displayMetrics.density * 14f, textPaint)
+        textPaint.color = Color.argb(128, 210, 230, 255)
+        textPaint.textSize = density * (if (isCompact) 7.5f else 9f)
+        canvas.drawText("Drag = Move • Tap = Click", w / 2f, h / 2f + density * 14f, textPaint)
     }
 }
 
