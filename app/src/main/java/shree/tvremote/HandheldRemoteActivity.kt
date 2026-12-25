@@ -495,14 +495,20 @@ class HandheldRemoteActivity : Activity() {
             val spv = SwipeTrackpadView().apply { visibility = if (currentMode == RemotePrefs.MODE_GESTURE) View.VISIBLE else View.GONE }
             val cpv = CursorTouchpadView(this@HandheldRemoteActivity,
                 onCursorMove = { dx, dy ->
-                    when (prefs.engineMode) {
-                        RemotePrefs.ENGINE_WIFI -> RemoteTransportManager.sendWifiCursor(prefs, dx.toInt(), dy.toInt(), false)
-                        RemotePrefs.ENGINE_UNIVERSAL_HID -> RemoteTransportManager.sendUniversalHidKey(KeyEvent.KEYCODE_DPAD_CENTER, false)
-                        else -> RemoteTransportManager.sendBroadcastCursor(this@HandheldRemoteActivity, prefs.targetPackage, dx.toInt(), dy.toInt(), false)
+                    val sens = prefs.cursorSensitivity
+                    val mdx = (dx * sens).toInt().coerceIn(-127, 127)
+                    val mdy = (dy * sens).toInt().coerceIn(-127, 127)
+                    if (mdx != 0 || mdy != 0) {
+                        when (prefs.engineMode) {
+                            RemotePrefs.ENGINE_WIFI -> RemoteTransportManager.sendWifiCursor(prefs, mdx, mdy, false)
+                            RemotePrefs.ENGINE_UNIVERSAL_HID -> RemoteTransportManager.sendUniversalHidMouseMove(mdx, mdy)
+                            else -> RemoteTransportManager.sendBroadcastCursor(this@HandheldRemoteActivity, prefs.targetPackage, mdx, mdy, false)
+                        }
                     }
                 },
                 onClick = {
-                    sendKey(null, KeyEvent.KEYCODE_DPAD_CENTER)
+                    if (prefs.hapticFeedback) window.decorView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    sendCursorClick(rightClick = false)
                 }
             ).apply { visibility = if (currentMode == RemotePrefs.MODE_CURSOR) View.VISIBLE else View.GONE }
 
@@ -524,10 +530,12 @@ class HandheldRemoteActivity : Activity() {
                     setPadding(0, dp(4), 0, 0)
                 }
                 val lClick = makePillButton("◀ L-Click", 10.5f, Color.rgb(44, 58, 106), Color.rgb(20, 28, 54), Color.argb(160, 125, 211, 252)) {
-                    sendKey(it, KeyEvent.KEYCODE_DPAD_CENTER)
+                    if (prefs.hapticFeedback) it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    sendCursorClick(rightClick = false)
                 }
                 val rClick = makePillButton("R-Click ▶", 10.5f, Color.rgb(64, 42, 96), Color.rgb(26, 20, 48), Color.argb(160, 196, 181, 253)) {
-                    sendKey(it, KeyEvent.KEYCODE_BACK)
+                    if (prefs.hapticFeedback) it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    sendCursorClick(rightClick = true)
                 }
                 clickRow.addView(lClick, LinearLayout.LayoutParams(0, dp(28), 1f).apply { rightMargin = dp(6) })
                 clickRow.addView(rClick, LinearLayout.LayoutParams(0, dp(28), 1f))
@@ -1639,6 +1647,14 @@ class HandheldRemoteActivity : Activity() {
         }
     }
 
+    private fun sendCursorClick(rightClick: Boolean) {
+        when (prefs.engineMode) {
+            RemotePrefs.ENGINE_UNIVERSAL_HID -> RemoteTransportManager.sendUniversalHidMouseClick(rightClick)
+            RemotePrefs.ENGINE_WIFI -> RemoteTransportManager.sendWifiCursor(prefs, 0, 0, click = !rightClick, rightClick = rightClick)
+            else -> RemoteTransportManager.sendBroadcastCursor(this, prefs.targetPackage, 0, 0, click = !rightClick, rightClick = rightClick)
+        }
+    }
+
     private fun updateStatusBanner() {
         val summary = RemoteTransportManager.getConnectionSummary(this, prefs)
         statusTv.text = "● ${summary.fullBanner}"
@@ -1690,7 +1706,7 @@ class CursorTouchpadView(
                     isDragging = true
                 }
                 if (dx != 0f || dy != 0f) {
-                    onCursorMove(dx * 1.5f, dy * 1.5f)
+                    onCursorMove(dx, dy)
                 }
                 return true
             }
@@ -1733,13 +1749,17 @@ class CursorTouchpadView(
         canvas.drawRoundRect(0f, 0f, w, h, r, r, paint)
         canvas.drawRoundRect(0f, 0f, w, h, r, r, strokePaint)
 
+        val isCompact = w < resources.displayMetrics.density * 140f
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(150, 255, 255, 255)
-            textSize = resources.displayMetrics.density * 11f
+            color = Color.argb(175, 235, 245, 255)
+            textSize = resources.displayMetrics.density * (if (isCompact) 9.5f else 11f)
             textAlign = Paint.Align.CENTER
             typeface = Typeface.DEFAULT_BOLD
         }
-        canvas.drawText("🖱 AIR MOUSE / CURSOR PAD", w / 2f, h / 2f + 4f, textPaint)
+        canvas.drawText(if (isCompact) "CURSOR PAD" else "AIR MOUSE / CURSOR PAD", w / 2f, h / 2f, textPaint)
+        textPaint.color = Color.argb(120, 210, 230, 255)
+        textPaint.textSize = resources.displayMetrics.density * (if (isCompact) 7.5f else 9f)
+        canvas.drawText("Drag = Move • Tap = Click", w / 2f, h / 2f + resources.displayMetrics.density * 14f, textPaint)
     }
 }
 

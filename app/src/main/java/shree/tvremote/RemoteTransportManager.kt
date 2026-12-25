@@ -1,15 +1,16 @@
 package shree.tvremote
 
-import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.view.KeyEvent
-import android.widget.EditText
 import java.io.BufferedReader
 import java.io.BufferedWriter
+import java.io.File
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
@@ -17,7 +18,11 @@ import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 object RemoteTransportManager {
 
@@ -30,12 +35,45 @@ object RemoteTransportManager {
     const val EXTRA_APP_PACKAGE = "app_package"
     const val ACTION_NAME_LAUNCH_APP = "LAUNCH_APP"
 
+    const val SERVICE_TYPE_BRIDGE = "_tvremote._tcp."
+    const val SERVICE_TYPE_ATV_REMOTE = "_androidtvremote2._tcp."
+    const val SERVICE_TYPE_CAST = "_googlecast._tcp."
+
+    enum class DiscoveredKind { BRIDGE, NATIVE_ATV, CAST, ADB }
+
+    data class DiscoveredTv(
+        val name: String,
+        val host: String,
+        val port: Int,
+        val kind: DiscoveredKind,
+        val source: String
+    ) {
+        val uniqueKey: String get() = "$host:$port"
+        val isDirectBridge: Boolean get() = kind == DiscoveredKind.BRIDGE
+        val badgeLabel: String
+            get() = when (kind) {
+                DiscoveredKind.BRIDGE -> "Ready (Bridge)"
+                DiscoveredKind.NATIVE_ATV -> "Android TV Native"
+                DiscoveredKind.CAST -> "Cast / TV Info"
+                DiscoveredKind.ADB -> "ADB Debug Port"
+            }
+    }
+
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val readPool = Executors.newCachedThreadPool()
+    private val heartbeatScheduler = Executors.newSingleThreadScheduledExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     var wifiStatus: String = "Disconnected"
+        private set
+
+    @Volatile
+    var wifiAuthFailed: Boolean = false
+        private set
+
+    @Volatile
+    var wifiPingMs: Long = -1L
         private set
 
     @Volatile
@@ -54,8 +92,26 @@ object RemoteTransportManager {
     var tvInstalledApps: List<Pair<String, String>> = emptyList()
         private set
 
+    @Volatile
     private var wifiSocket: Socket? = null
+
+    @Volatile
     private var wifiWriter: BufferedWriter? = null
+
+    @Volatile
+    private var lastPingSentAtMs: Long = 0L
+
+    @Volatile
+    private var activeWifiHost: String = ""
+
+    @Volatile
+    private var activeWifiPort: Int = RemotePrefs.DEFAULT_WIFI_PORT
+
+    @Volatile
+    private var activeWifiPin: String = ""
+
+    private var heartbeatTask: ScheduledFuture<*>? = null
+    private var activeScanCancel: AtomicBoolean? = null
 
     private val statusListeners = LinkedHashSet<() -> Unit>()
     private val textFocusListeners = LinkedHashSet<(Boolean) -> Unit>()
@@ -141,7 +197,10 @@ object RemoteTransportManager {
                     val label = BluetoothHidController.connectedTvName.ifBlank {
                         prefs.hidDeviceName.ifBlank { "Universal TV" }
                     }
-                    ConnectionSummary(true, label, "Connected: $label • Universal BT HID")
+                    val conflictTag = if (BluetoothHidController.isA2dpAudioConflict) " • Audio Conflict" else ""
+                    val tx = BluetoothHidController.txPacketCount
+                    val txTag = if (tx > 0) " • TX:$tx" else ""
+                    ConnectionSummary(true, label, "Connected: $label • 3-in-1 BT HID$txTag$conflictTag")
                 } else {
                     val target = prefs.hidDeviceName.ifBlank { "No TV paired" }
                     ConnectionSummary(false, "TV: Off", "Universal TV ($target): ${BluetoothHidController.status}")
@@ -150,7 +209,8 @@ object RemoteTransportManager {
             RemotePrefs.ENGINE_WIFI -> {
                 if (isWifiConnected()) {
                     val label = connectedTvName.ifBlank { prefs.wifiHost }
-                    ConnectionSummary(true, label, "Connected: $label (${prefs.wifiHost}:${prefs.wifiPort}) • Wi-Fi")
+                    val lat = if (wifiPingMs >= 0) " • ${wifiPingMs}ms" else ""
+                    ConnectionSummary(true, label, "Connected: $label (${prefs.wifiHost}:${prefs.wifiPort})$lat • Wi-Fi")
                 } else {
                     val target = if (prefs.wifiHost.isNotBlank()) "${prefs.wifiHost}:${prefs.wifiPort}" else "No TV IP"
                     ConnectionSummary(false, "Wi-Fi: Off", "Wi-Fi TV: $wifiStatus ($target)")
@@ -226,15 +286,28 @@ object RemoteTransportManager {
         targetPkg: String,
         dx: Int,
         dy: Int,
-        click: Boolean
+        click: Boolean,
+        rightClick: Boolean = false
     ) {
+        val actionName = when {
+            rightClick -> "CURSOR_RCLICK"
+            click -> "CURSOR_CLICK"
+            else -> "CURSOR_MOVE"
+        }
         val makeIntent = { action: String ->
             Intent(action).apply {
                 if (targetPkg.isNotBlank() && targetPkg != RemotePrefs.TARGET_ALL) {
                     setPackage(targetPkg)
                 }
-                putExtra(EXTRA_KEY_CODE, if (click) KeyEvent.KEYCODE_DPAD_CENTER else 0)
-                putExtra(EXTRA_ACTION_NAME, if (click) "CURSOR_CLICK" else "CURSOR_MOVE")
+                putExtra(
+                    EXTRA_KEY_CODE,
+                    when {
+                        rightClick -> KeyEvent.KEYCODE_BACK
+                        click -> KeyEvent.KEYCODE_DPAD_CENTER
+                        else -> 0
+                    }
+                )
+                putExtra(EXTRA_ACTION_NAME, actionName)
                 putExtra(EXTRA_TEXT_CHAR, "$dx,$dy")
             }
         }
@@ -242,7 +315,7 @@ object RemoteTransportManager {
         ctx.sendBroadcast(makeIntent(LEGACY_ACTION_REMOTE_KEY))
     }
 
-    // --- Mode 2: Universal TV (Bluetooth HID) ---
+    // --- Mode 2: Universal TV (3-in-1 Bluetooth HID) ---
     fun sendUniversalHidKey(keyCode: Int, longPress: Boolean = false) {
         BluetoothHidController.sendKeyEvent(keyCode, longPress)
     }
@@ -251,30 +324,54 @@ object RemoteTransportManager {
         BluetoothHidController.sendTextChar(ch)
     }
 
-    // --- Mode 3: Wi-Fi TV (Manual IP:Port:PIN + Two-Way Focus Sync) ---
-    fun connectWifi(host: String, port: Int, pairCode: String = "") {
-        if (host.isBlank()) {
-            wifiStatus = "Enter TV IP address"
+    fun sendUniversalHidMouseMove(dx: Int, dy: Int, wheel: Int = 0) {
+        BluetoothHidController.sendMouseMove(dx, dy, wheel)
+    }
+
+    fun sendUniversalHidMouseClick(rightClick: Boolean = false) {
+        BluetoothHidController.sendMouseClick(
+            if (rightClick) BluetoothHidController.MOUSE_BTN_RIGHT else BluetoothHidController.MOUSE_BTN_LEFT
+        )
+    }
+
+    // --- Mode 3: Wi-Fi TV (mDNS Auto-Discovery + Hotspot Scan + Heartbeat + Auth) ---
+    fun connectWifi(host: String, port: Int, pairCode: String = "", ctx: Context? = null) {
+        val cleanHost = host.trim()
+        if (cleanHost.isBlank()) {
+            wifiStatus = "Enter TV IP or tap Scan"
             notifyStatusChanged()
             return
         }
-        wifiStatus = "Connecting to $host:$port..."
+        activeWifiHost = cleanHost
+        activeWifiPort = port
+        activeWifiPin = pairCode.trim()
+        wifiAuthFailed = false
+        wifiPingMs = -1L
+        wifiStatus = "Connecting to $cleanHost:$port..."
         notifyStatusChanged()
         ioExecutor.execute {
             closeWifiInternal()
             try {
                 val sock = Socket()
-                sock.connect(InetSocketAddress(host, port), 2500)
+                sock.connect(InetSocketAddress(cleanHost, port), 2600)
                 sock.tcpNoDelay = true
+                sock.keepAlive = true
+                sock.soTimeout = 14000
                 val writer = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), Charsets.UTF_8))
-                if (pairCode.isNotBlank()) {
-                    writer.write("PAIR:${pairCode.trim()}\n")
+                if (activeWifiPin.isNotBlank()) {
+                    writer.write("PAIR:$activeWifiPin\n")
                     writer.flush()
                 }
                 wifiSocket = sock
                 wifiWriter = writer
-                wifiStatus = "Connected ($host:$port)"
-                startWifiReadLoop(sock.getInputStream())
+                wifiStatus = "Connected ($cleanHost:$port)"
+                lastPingSentAtMs = System.currentTimeMillis()
+                try {
+                    writer.write("PING\n")
+                    writer.flush()
+                } catch (_: Exception) {}
+                startHeartbeatLoop()
+                startWifiReadLoop(sock, ctx?.applicationContext)
             } catch (e: Exception) {
                 closeWifiInternal()
                 wifiStatus = "Failed: ${e.message ?: "Check TV IP, Port & PIN"}"
@@ -286,31 +383,91 @@ object RemoteTransportManager {
     fun disconnectWifi() {
         ioExecutor.execute {
             closeWifiInternal()
+            wifiAuthFailed = false
             wifiStatus = "Disconnected"
             notifyStatusChanged()
         }
     }
 
+    private fun startHeartbeatLoop() {
+        heartbeatTask?.cancel(false)
+        heartbeatTask = heartbeatScheduler.scheduleAtFixedRate({
+            val sock = wifiSocket
+            val writer = wifiWriter
+            if (sock == null || writer == null || sock.isClosed) {
+                heartbeatTask?.cancel(false)
+                return@scheduleAtFixedRate
+            }
+            try {
+                lastPingSentAtMs = System.currentTimeMillis()
+                synchronized(writer) {
+                    writer.write("PING\n")
+                    writer.flush()
+                }
+            } catch (_: Exception) {
+                closeWifiInternal()
+                wifiStatus = "Connection lost (timeout)"
+                notifyStatusChanged()
+            }
+        }, 4500L, 4500L, TimeUnit.MILLISECONDS)
+    }
+
     private fun closeWifiInternal() {
+        heartbeatTask?.cancel(false)
+        heartbeatTask = null
         try { wifiWriter?.close() } catch (_: Exception) {}
         try { wifiSocket?.close() } catch (_: Exception) {}
         wifiWriter = null
         wifiSocket = null
+        wifiPingMs = -1L
         connectedTvName = ""
         connectedTvPackage = ""
         tvInstalledApps = emptyList()
     }
 
-    private fun startWifiReadLoop(stream: InputStream) {
+    private fun startWifiReadLoop(sock: Socket, appCtx: Context?) {
         readPool.execute {
             try {
-                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).forEachLine { line ->
+                BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8)).forEachLine { line ->
                     when {
                         line.startsWith("HELLO:") -> {
                             val parts = line.split(":", limit = 3)
                             connectedTvName = parts.getOrNull(1)?.trim().orEmpty()
                             connectedTvPackage = parts.getOrNull(2)?.trim().orEmpty()
+                            if (appCtx != null && activeWifiHost.isNotBlank()) {
+                                RemotePrefs(appCtx).rememberWifiTv(
+                                    connectedTvName.ifBlank { activeWifiHost },
+                                    activeWifiHost,
+                                    activeWifiPort,
+                                    activeWifiPin
+                                )
+                            }
+                            wifiStatus = "Connected (${connectedTvName.ifBlank { activeWifiHost }})"
                             notifyStatusChanged()
+                        }
+                        line == "AUTH_OK" -> {
+                            wifiAuthFailed = false
+                            wifiStatus = "Paired (${connectedTvName.ifBlank { activeWifiHost }})"
+                            if (appCtx != null && activeWifiHost.isNotBlank()) {
+                                RemotePrefs(appCtx).rememberWifiTv(
+                                    connectedTvName.ifBlank { activeWifiHost },
+                                    activeWifiHost,
+                                    activeWifiPort,
+                                    activeWifiPin
+                                )
+                            }
+                            notifyStatusChanged()
+                        }
+                        line == "AUTH_FAIL" -> {
+                            wifiAuthFailed = true
+                            wifiStatus = "Wrong PIN • Check PIN shown on TV"
+                            notifyStatusChanged()
+                        }
+                        line == "PONG" -> {
+                            if (lastPingSentAtMs > 0L) {
+                                wifiPingMs = (System.currentTimeMillis() - lastPingSentAtMs).coerceAtLeast(1L)
+                                notifyStatusChanged()
+                            }
                         }
                         line.startsWith("APPS:") -> {
                             val payload = line.removePrefix("APPS:").trim()
@@ -332,9 +489,11 @@ object RemoteTransportManager {
                 }
             } catch (_: Exception) {
             } finally {
-                if (isWifiConnected()) {
+                if (wifiSocket === sock) {
                     closeWifiInternal()
-                    wifiStatus = "Disconnected"
+                    if (!wifiAuthFailed) {
+                        wifiStatus = "Disconnected"
+                    }
                     notifyStatusChanged()
                 }
             }
@@ -350,8 +509,13 @@ object RemoteTransportManager {
         sendWifiRaw(prefs, "APP:${appPackage.trim()}\n")
     }
 
-    fun sendWifiCursor(prefs: RemotePrefs, dx: Int, dy: Int, click: Boolean) {
-        val line = if (click) "MOUSE:CLICK\n" else "MOUSE:$dx:$dy\n"
+    fun sendWifiCursor(prefs: RemotePrefs, dx: Int, dy: Int, click: Boolean, rightClick: Boolean = false, scroll: Int = 0) {
+        val line = when {
+            rightClick -> "MOUSE:RCLICK\n"
+            click -> "MOUSE:CLICK\n"
+            scroll != 0 -> "MOUSE:SCROLL:$scroll\n"
+            else -> "MOUSE:$dx:$dy\n"
+        }
         sendWifiRaw(prefs, line)
     }
 
@@ -371,28 +535,267 @@ object RemoteTransportManager {
                 if (wifiWriter == null || wifiSocket?.isClosed == true) {
                     val host = prefs.wifiHost
                     if (host.isBlank()) return@execute
+                    activeWifiHost = host
+                    activeWifiPort = prefs.wifiPort
+                    activeWifiPin = prefs.wifiPairCode
                     val sock = Socket()
-                    sock.connect(InetSocketAddress(host, prefs.wifiPort), 1800)
+                    sock.connect(InetSocketAddress(host, prefs.wifiPort), 1900)
                     sock.tcpNoDelay = true
+                    sock.keepAlive = true
+                    sock.soTimeout = 14000
                     val writer = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), Charsets.UTF_8))
                     if (prefs.wifiPairCode.isNotBlank()) {
                         writer.write("PAIR:${prefs.wifiPairCode}\n")
+                        writer.flush()
                     }
                     wifiSocket = sock
                     wifiWriter = writer
                     wifiStatus = "Connected ($host:${prefs.wifiPort})"
-                    startWifiReadLoop(sock.getInputStream())
+                    startHeartbeatLoop()
+                    startWifiReadLoop(sock, null)
                     notifyStatusChanged()
                 }
-                wifiWriter?.apply {
-                    write(line)
-                    flush()
+                wifiWriter?.let { w ->
+                    synchronized(w) {
+                        w.write(line)
+                        w.flush()
+                    }
                 }
             } catch (e: Exception) {
                 closeWifiInternal()
                 wifiStatus = "Lost connection: ${e.message ?: "Retry"}"
                 notifyStatusChanged()
             }
+        }
+    }
+
+    fun cancelWifiScan() {
+        activeScanCancel?.set(true)
+    }
+
+    /**
+     * Hybrid TV Discovery (Wi-Fi Router + Mobile Hotspot):
+     *   1. Android NSD / mDNS (`_tvremote._tcp.`, `_androidtvremote2._tcp.`, `_googlecast._tcp.`)
+     *   2. Direct ARP cache clients (instant Hotspot client detection)
+     *   3. Bounded multi-threaded TCP scan including Bridge port 7079, Android TV 6466/6467, Cast 8008/8009, ADB 5555
+     */
+    fun scanLocalTvNetwork(
+        ctx: Context,
+        onDeviceFound: (DiscoveredTv) -> Unit,
+        onScanFinished: (Int) -> Unit
+    ) {
+        activeScanCancel?.set(true)
+        val cancelled = AtomicBoolean(false)
+        activeScanCancel = cancelled
+
+        val appCtx = ctx.applicationContext
+        val seen = ConcurrentHashMap<String, DiscoveredTv>()
+        val emittedCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+        fun emit(tv: DiscoveredTv) {
+            if (cancelled.get()) return
+            val existing = seen.putIfAbsent(tv.uniqueKey, tv)
+            if (existing == null) {
+                emittedCount.incrementAndGet()
+                mainHandler.post { if (!cancelled.get()) onDeviceFound(tv) }
+            } else if (existing.name == existing.host && tv.name != tv.host) {
+                seen[tv.uniqueKey] = tv
+            }
+        }
+
+        Thread {
+            val nsd = appCtx.getSystemService(Context.NSD_SERVICE) as? NsdManager
+            val wm = appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mLock = try {
+                wm?.createMulticastLock("tvremote_mdns_lock")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            } catch (_: Exception) {
+                null
+            }
+
+            val listeners = mutableListOf<NsdManager.DiscoveryListener>()
+            val serviceTypes = listOf(
+                SERVICE_TYPE_BRIDGE to DiscoveredKind.BRIDGE,
+                SERVICE_TYPE_ATV_REMOTE to DiscoveredKind.NATIVE_ATV,
+                SERVICE_TYPE_CAST to DiscoveredKind.CAST
+            )
+
+            if (nsd != null) {
+                serviceTypes.forEach { (type, kind) ->
+                    val listener = object : NsdManager.DiscoveryListener {
+                        override fun onDiscoveryStarted(regType: String?) {}
+                        override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                            if (cancelled.get()) return
+                            try {
+                                nsd.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                                    override fun onResolveFailed(info: NsdServiceInfo?, errorCode: Int) {}
+                                    override fun onServiceResolved(info: NsdServiceInfo) {
+                                        val host = info.host?.hostAddress ?: return
+                                        val port = info.port
+                                        val rawName = info.serviceName ?: host
+                                        emit(DiscoveredTv(rawName, host, port, kind, "mDNS"))
+                                    }
+                                })
+                            } catch (_: Exception) {}
+                        }
+                        override fun onServiceLost(serviceInfo: NsdServiceInfo?) {}
+                        override fun onDiscoveryStopped(serviceType: String?) {}
+                        override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+                        override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+                    }
+                    try {
+                        nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener)
+                        listeners.add(listener)
+                    } catch (_: Exception) {}
+                }
+            }
+
+            // Collect ARP table entries (direct Hotspot clients) + active IPv4 subnet prefixes
+            val targetHosts = linkedSetOf<String>()
+            try {
+                val arp = File("/proc/net/arp")
+                if (arp.exists() && arp.canRead()) {
+                    arp.forEachLine { line ->
+                        val parts = line.trim().split(Regex("\\s+"))
+                        if (parts.size >= 4 && parts[0] != "IP" && parts[0].contains(".")) {
+                            val ip = parts[0]
+                            val mac = parts[3]
+                            if (mac != "00:00:00:00:00:00" && !ip.startsWith("0.")) {
+                                targetHosts.add(ip)
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+
+            val prefixes = linkedSetOf<String>()
+            val ownIps = mutableSetOf<String>()
+            try {
+                NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().forEach { iface ->
+                    if (iface.isUp && !iface.isLoopback) {
+                        iface.inetAddresses.toList().forEach { addr ->
+                            if (!addr.isLoopbackAddress && addr is Inet4Address) {
+                                val ip = addr.hostAddress ?: ""
+                                ownIps.add(ip)
+                                val lastDot = ip.lastIndexOf('.')
+                                if (lastDot > 0) {
+                                    prefixes.add(ip.substring(0, lastDot + 1))
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+
+            try {
+                @Suppress("DEPRECATION")
+                val ipInt = wm?.connectionInfo?.ipAddress ?: 0
+                if (ipInt != 0) {
+                    val wifiIp = String.format(
+                        "%d.%d.%d.%d",
+                        ipInt and 0xff,
+                        ipInt shr 8 and 0xff,
+                        ipInt shr 16 and 0xff,
+                        ipInt shr 24 and 0xff
+                    )
+                    ownIps.add(wifiIp)
+                    prefixes.add(wifiIp.substringBeforeLast('.') + ".")
+                }
+            } catch (_: Exception) {}
+
+            if (prefixes.isEmpty()) {
+                prefixes.add("192.168.43.")
+                prefixes.add("192.168.1.")
+                prefixes.add("192.168.0.")
+            } else {
+                // Always include common Android hotspot prefix if not already scanning it
+                prefixes.add("192.168.43.")
+            }
+
+            // Always scan our own Bridge default port (7079) first!
+            val commonPorts = intArrayOf(
+                RemotePrefs.DEFAULT_WIFI_PORT, // 7079 - TvRemoteBridge v2!
+                6466,                          // Android TV Remote v2 TLS
+                6467,                          // Android TV Remote v2 Pairing
+                6464,                          // Legacy / custom bridge
+                8008,                          // Cast HTTP
+                8009,                          // Cast TLS
+                5555                           // ADB over TCP
+            )
+
+            val deadlineMs = System.currentTimeMillis() + 3600L
+            val scanPool = Executors.newFixedThreadPool(28)
+
+            fun probeHost(host: String, timeoutMs: Int) {
+                if (cancelled.get() || System.currentTimeMillis() > deadlineMs) return
+                for (port in commonPorts) {
+                    if (cancelled.get() || System.currentTimeMillis() > deadlineMs) return
+                    try {
+                        Socket().use { sock ->
+                            sock.connect(InetSocketAddress(host, port), timeoutMs)
+                            if (!sock.isConnected) return@use
+                            val (label, kind) = when (port) {
+                                RemotePrefs.DEFAULT_WIFI_PORT, 6464 -> {
+                                    val helloName = tryProbeBridgeHello(sock)
+                                    (helloName ?: host) to DiscoveredKind.BRIDGE
+                                }
+                                6466, 6467 -> "Android TV ($host)" to DiscoveredKind.NATIVE_ATV
+                                8008, 8009 -> "Smart TV / Cast ($host)" to DiscoveredKind.CAST
+                                5555 -> "TV ADB ($host)" to DiscoveredKind.ADB
+                                else -> host to DiscoveredKind.BRIDGE
+                            }
+                            emit(DiscoveredTv(label, host, port, kind, "LAN"))
+                            return
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+
+            // Priority 1: Direct ARP hotspot clients
+            targetHosts.filter { it !in ownIps }.forEach { host ->
+                scanPool.submit { probeHost(host, 240) }
+            }
+
+            // Priority 2: Active Wi-Fi & Hotspot subnets
+            prefixes.forEach { prefix ->
+                for (i in 1 until 255) {
+                    val host = "$prefix$i"
+                    if (host in ownIps || host in targetHosts) continue
+                    scanPool.submit { probeHost(host, 150) }
+                }
+            }
+
+            // Wait cleanly until the single hard deadline
+            while (!cancelled.get() && System.currentTimeMillis() < deadlineMs) {
+                try { Thread.sleep(120L) } catch (_: InterruptedException) { break }
+            }
+
+            scanPool.shutdownNow()
+            listeners.forEach { l ->
+                try { nsd?.stopServiceDiscovery(l) } catch (_: Exception) {}
+            }
+            try { if (mLock?.isHeld == true) mLock.release() } catch (_: Exception) {}
+
+            mainHandler.post {
+                if (!cancelled.get()) {
+                    onScanFinished(emittedCount.get())
+                }
+            }
+        }.start()
+    }
+
+    private fun tryProbeBridgeHello(sock: Socket): String? {
+        return try {
+            sock.soTimeout = 220
+            val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+            val firstLine = reader.readLine() ?: return null
+            if (firstLine.startsWith("HELLO:")) {
+                firstLine.split(":", limit = 3).getOrNull(1)?.trim()?.ifBlank { null }
+            } else null
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -439,11 +842,11 @@ object RemoteTransportManager {
         else -> 0
     }
 
-    const val TV_BRIDGE_CODE_SNIPPET = """// Optional helper ONLY for Mobile Test (Local Broadcast) & Wi-Fi TV (Two-Way Auto-QWERTY).
+    const val TV_BRIDGE_CODE_SNIPPET = """// TvRemoteBridge.kt v2 — Auto-Discovery (mDNS), Port 7079, PIN Auth, Heartbeat, TV Apps & Cursor
 // NOTE: Universal TV (Bluetooth HID) mode needs ZERO code on the TV!
 //
-// Drop TvRemoteBridge.kt into your Main Android TV App:
-// Call TvRemoteBridge.attach(this) { info -> /* display info.ip, info.wifiPort, info.pairCode */ }
+// Drop into your Android TV App:
+// Call TvRemoteBridge.attach(this) { info -> /* show info.ip, info.wifiPort, info.pairCode */ }
 // Call TvRemoteBridge.detach(this) inside onDestroy().
 
 package your.tv.app
@@ -453,6 +856,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -469,6 +874,7 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 data class PairingInfo(
     val ip: String,
@@ -479,8 +885,13 @@ data class PairingInfo(
 object TvRemoteBridge {
     private const val ACTION_REMOTE = "shree.tvremote.ACTION_REMOTE_KEY"
     private const val LEGACY_ACTION_REMOTE = "shree.remote.sim.ACTION_REMOTE_KEY"
+    private const val DEFAULT_PORT = 7079
+    private const val SERVICE_TYPE = "_tvremote._tcp."
     private var receiver: BroadcastReceiver? = null
     private var focusListener: ViewTreeObserver.OnGlobalFocusChangeListener? = null
+    private var nsdManager: NsdManager? = null
+    private var nsdRegListener: NsdManager.RegistrationListener? = null
+    private var serverSocket: ServerSocket? = null
     @Volatile private var running = false
     @Volatile private var lastTextFocus = false
     private val pool = Executors.newCachedThreadPool()
@@ -488,7 +899,7 @@ object TvRemoteBridge {
 
     @Volatile var activePairCode: String = ""
         private set
-    @Volatile var activeWifiPort: Int = 0
+    @Volatile var activeWifiPort: Int = DEFAULT_PORT
         private set
 
     fun attach(activity: Activity, onPairingReady: ((PairingInfo) -> Unit)? = null) {
@@ -496,7 +907,7 @@ object TvRemoteBridge {
         val pin = (1000..9999).random().toString()
         activePairCode = pin
 
-        // 1. Local Broadcast (Mobile Test — keeps phone keyboard as Gboard)
+        // 1. Local Broadcast (Mobile Test)
         val rec = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 val code = intent?.getIntExtra("key_code", 0) ?: 0
@@ -506,16 +917,14 @@ object TvRemoteBridge {
             }
         }
         receiver = rec
-        val filter = IntentFilter(ACTION_REMOTE).apply {
-            addAction(LEGACY_ACTION_REMOTE)
-        }
+        val filter = IntentFilter(ACTION_REMOTE).apply { addAction(LEGACY_ACTION_REMOTE) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             activity.registerReceiver(rec, filter, Context.RECEIVER_EXPORTED)
         } else {
             activity.registerReceiver(rec, filter)
         }
 
-        // Watch text input focus so remote auto-opens QWERTY below D-Pad
+        // Watch text input focus so remote auto-opens QWERTY
         val fl = ViewTreeObserver.OnGlobalFocusChangeListener { _, newFocus ->
             val isText = newFocus is EditText || (newFocus?.onCheckIsTextEditor() == true)
             if (isText != lastTextFocus) {
@@ -526,19 +935,21 @@ object TvRemoteBridge {
         focusListener = fl
         activity.window.decorView.viewTreeObserver.addOnGlobalFocusChangeListener(fl)
 
-        // 2. Dynamic Wi-Fi TCP Server (OS picks any free port)
+        // 2. Fixed Port 7079 TCP Server + mDNS Auto-Discovery Broadcast
         pool.execute {
             try {
-                ServerSocket(0).use { server ->
-                    activeWifiPort = server.localPort
-                    val ip = getLocalIpv4()
-                    activity.runOnUiThread {
-                        onPairingReady?.invoke(PairingInfo(ip, activeWifiPort, pin))
-                    }
-                    while (running) {
-                        val client = server.accept()
-                        pool.execute { handleClient(activity, client.getInputStream(), client.getOutputStream()) }
-                    }
+                val server = try { ServerSocket(DEFAULT_PORT) } catch (_: Exception) { ServerSocket(0) }
+                serverSocket = server
+                activeWifiPort = server.localPort
+                val ip = getLocalIpv4()
+                registerNsdService(activity, Build.MODEL, activeWifiPort)
+                activity.runOnUiThread {
+                    onPairingReady?.invoke(PairingInfo(ip, activeWifiPort, pin))
+                }
+                while (running) {
+                    val client = server.accept()
+                    client.tcpNoDelay = true
+                    pool.execute { handleClient(activity, client.getInputStream(), client.getOutputStream()) }
                 }
             } catch (_: Exception) {}
         }
@@ -546,6 +957,9 @@ object TvRemoteBridge {
 
     fun detach(activity: Activity) {
         running = false
+        try { serverSocket?.close() } catch (_: Exception) {}
+        serverSocket = null
+        unregisterNsdService()
         receiver?.let { try { activity.unregisterReceiver(it) } catch (_: Exception) {} }
         receiver = null
         focusListener?.let {
@@ -555,18 +969,57 @@ object TvRemoteBridge {
         clientWriters.clear()
     }
 
+    private fun registerNsdService(ctx: Context, tvName: String, port: Int) {
+        try {
+            val mgr = ctx.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
+            nsdManager = mgr
+            val info = NsdServiceInfo().apply {
+                serviceName = "TV-${'$'}tvName"
+                serviceType = SERVICE_TYPE
+                setPort(port)
+            }
+            val l = object : NsdManager.RegistrationListener {
+                override fun onServiceRegistered(serviceInfo: NsdServiceInfo?) {}
+                override fun onRegistrationFailed(serviceInfo: NsdServiceInfo?, errorCode: Int) {}
+                override fun onServiceUnregistered(serviceInfo: NsdServiceInfo?) {}
+                override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo?, errorCode: Int) {}
+            }
+            nsdRegListener = l
+            mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, l)
+        } catch (_: Exception) {}
+    }
+
+    private fun unregisterNsdService() {
+        val l = nsdRegListener ?: return
+        try { nsdManager?.unregisterService(l) } catch (_: Exception) {}
+        nsdRegListener = null
+    }
+
     private fun handleClient(activity: Activity, input: InputStream, output: OutputStream) {
         val writer = BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8))
         clientWriters.add(writer)
         try {
-            writer.write("HELLO:" + Build.MODEL + ":" + activity.packageName + "\n")
-            if (lastTextFocus) writer.write("FOCUS:TEXT_ON\n")
-            writer.flush()
+            synchronized(writer) {
+                writer.write("HELLO:" + Build.MODEL + ":" + activity.packageName + "\n")
+                if (lastTextFocus) writer.write("FOCUS:TEXT_ON\n")
+                writer.flush()
+            }
 
             var authorized = activePairCode.isEmpty()
             BufferedReader(InputStreamReader(input, Charsets.UTF_8)).forEachLine { line ->
+                if (line == "PING") {
+                    synchronized(writer) {
+                        writer.write("PONG\n")
+                        writer.flush()
+                    }
+                    return@forEachLine
+                }
                 if (line.startsWith("PAIR:")) {
                     authorized = line.removePrefix("PAIR:").trim() == activePairCode
+                    synchronized(writer) {
+                        writer.write(if (authorized) "AUTH_OK\n" else "AUTH_FAIL\n")
+                        writer.flush()
+                    }
                     return@forEachLine
                 }
                 if (!authorized) return@forEachLine
@@ -585,8 +1038,10 @@ object TvRemoteBridge {
                                 .distinctBy { it.second }
                                 .sortedBy { it.first.lowercase() }
                                 .joinToString(";") { "${'$'}{it.first}|${'$'}{it.second}" }
-                            writer.write("APPS:${'$'}encoded\n")
-                            writer.flush()
+                            synchronized(writer) {
+                                writer.write("APPS:${'$'}encoded\n")
+                                writer.flush()
+                            }
                         } catch (_: Exception) {}
                     }
                     return@forEachLine
@@ -605,23 +1060,26 @@ object TvRemoteBridge {
                 if (line.startsWith("MOUSE:")) {
                     val payload = line.removePrefix("MOUSE:").trim()
                     activity.runOnUiThread {
-                        if (payload == "CLICK") {
-                            val now = SystemClock.uptimeMillis()
-                            activity.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER, 0, 0, -1, 0, 0))
-                            activity.dispatchKeyEvent(KeyEvent(now, now + 20, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER, 0, 0, -1, 0, 0))
-                        } else {
-                            val parts = payload.split(":")
-                            val dx = parts.getOrNull(0)?.toIntOrNull() ?: 0
-                            val dy = parts.getOrNull(1)?.toIntOrNull() ?: 0
-                            // Dispatch directional nudge if dx/dy exceeds threshold
-                            val code = when {
-                                abs(dx) > abs(dy) -> if (dx > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
-                                else -> if (dy > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+                        val code = when {
+                            payload == "CLICK" -> KeyEvent.KEYCODE_DPAD_CENTER
+                            payload == "RCLICK" -> KeyEvent.KEYCODE_BACK
+                            payload.startsWith("SCROLL:") -> {
+                                val s = payload.removePrefix("SCROLL:").toIntOrNull() ?: 0
+                                if (s > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
                             }
-                            val now = SystemClock.uptimeMillis()
-                            activity.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, 0, -1, 0, 0))
-                            activity.dispatchKeyEvent(KeyEvent(now, now + 20, KeyEvent.ACTION_UP, code, 0, 0, -1, 0, 0))
+                            else -> {
+                                val parts = payload.split(":")
+                                val dx = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                                val dy = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                                when {
+                                    abs(dx) > abs(dy) -> if (dx > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+                                    else -> if (dy > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+                                }
+                            }
                         }
+                        val now = SystemClock.uptimeMillis()
+                        activity.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, 0, -1, 0, 0))
+                        activity.dispatchKeyEvent(KeyEvent(now, now + 20, KeyEvent.ACTION_UP, code, 0, 0, -1, 0, 0))
                     }
                     return@forEachLine
                 }
@@ -638,7 +1096,22 @@ object TvRemoteBridge {
             clientWriters.remove(writer)
         }
     }
-"""
+
+    private fun broadcastToClients(msg: String) {
+        pool.execute {
+            clientWriters.forEach { w ->
+                try {
+                    synchronized(w) {
+                        w.write(msg)
+                        w.flush()
+                    }
+                } catch (_: Exception) {
+                    clientWriters.remove(w)
+                }
+            }
+        }
+    }
+
     private fun getLocalIpv4(): String {
         return try {
             NetworkInterface.getNetworkInterfaces().toList()
@@ -646,58 +1119,6 @@ object TvRemoteBridge {
                 .firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
                 ?.hostAddress ?: "0.0.0.0"
         } catch (_: Exception) { "0.0.0.0" }
-    }
-
-    fun scanLocalTvNetwork(
-        ctx: Context,
-        onDeviceFound: (String, Int) -> Unit,
-        onScanFinished: (Int) -> Unit
-    ) {
-        Thread {
-            val foundCount = java.util.concurrent.atomic.AtomicInteger(0)
-            try {
-                val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
-                val ipInt = wm?.connectionInfo?.ipAddress ?: 0
-                val prefix = if (ipInt != 0) {
-                    String.format(
-                        "%d.%d.%d.",
-                        ipInt and 0xff,
-                        ipInt shr 8 and 0xff,
-                        ipInt shr 16 and 0xff
-                    )
-                } else {
-                    "192.168.1."
-                }
-
-                val commonPorts = intArrayOf(6464, 5555, 8008, 8009)
-                val pool = Executors.newFixedThreadPool(20)
-                val tasks = mutableListOf<java.util.concurrent.Future<*>>()
-
-                for (i in 1 until 255) {
-                    val p = prefix
-                    val host = "$p$i"
-                    tasks.add(pool.submit {
-                        for (port in commonPorts) {
-                            try {
-                                Socket().use { socket ->
-                                    socket.connect(InetSocketAddress(host, port), 180)
-                                    if (socket.isConnected) {
-                                        foundCount.incrementAndGet()
-                                        onDeviceFound(host, port)
-                                        return@submit
-                                    }
-                                }
-                            } catch (_: Exception) {}
-                        }
-                    })
-                }
-                tasks.forEach { try { it.get(1500, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: Exception) {} }
-                pool.shutdownNow()
-                onScanFinished(foundCount.get())
-            } catch (e: Exception) {
-                onScanFinished(foundCount.get())
-            }
-        }.start()
     }
 
     private fun dispatchToActivity(activity: Activity, keyCode: Int, longPress: Boolean, ch: String?) {
@@ -722,5 +1143,5 @@ object TvRemoteBridge {
             }
         }
     }
+}"""
 }
-

@@ -66,10 +66,10 @@ class RemoteAccessibilityService : AccessibilityService() {
             onAction = ::performRemoteAction,
             onTextInput = ::performTextInput,
             onToggleMode = {
-                prefs.overlayMode = if (prefs.overlayMode == RemotePrefs.MODE_DPAD) {
-                    RemotePrefs.MODE_GESTURE
-                } else {
-                    RemotePrefs.MODE_DPAD
+                prefs.overlayMode = when (prefs.overlayMode) {
+                    RemotePrefs.MODE_DPAD -> RemotePrefs.MODE_GESTURE
+                    RemotePrefs.MODE_GESTURE -> RemotePrefs.MODE_CURSOR
+                    else -> RemotePrefs.MODE_DPAD
                 }
             },
             onToggleQwerty = {

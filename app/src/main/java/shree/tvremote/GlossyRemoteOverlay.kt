@@ -90,6 +90,7 @@ class GlossyRemoteOverlay(
     private var modeChipView: TextView? = null
     private var dpadView: View? = null
     private var swipePadView: View? = null
+    private var cursorPadView: View? = null
     private var keyboardToggleBtn: TextView? = null
     private var keyboardDrawerView: LinearLayout? = null
     private var resizeLabelView: TextView? = null
@@ -403,6 +404,7 @@ class GlossyRemoteOverlay(
         modeChipView = null
         dpadView = null
         swipePadView = null
+        cursorPadView = null
         keyboardToggleBtn = null
         keyboardDrawerView = null
         resizeLabelView = null
@@ -602,26 +604,38 @@ class GlossyRemoteOverlay(
         }
     }
 
+    private fun modeChipLabel(mode: String): String = when (mode) {
+        RemotePrefs.MODE_GESTURE -> "Swipe"
+        RemotePrefs.MODE_CURSOR -> "Mouse"
+        else -> "Pad"
+    }
+
     private fun switchPadMode(newMode: String) {
         currentMode = newMode
-        val isGesture = newMode == RemotePrefs.MODE_GESTURE
-        modeChipView?.text = if (isGesture) "Swipe" else "Pad"
-        val showView = if (isGesture) swipePadView else dpadView
-        val hideView = if (isGesture) dpadView else swipePadView
-        hideView?.animate()?.cancel()
-        showView?.animate()?.cancel()
-        hideView?.animate()?.alpha(0f)?.scaleX(0.92f)?.scaleY(0.92f)?.setDuration(110L)?.withEndAction {
-            hideView.visibility = View.GONE
-        }?.start()
-        showView?.apply {
-            alpha = 0f
-            scaleX = 0.90f
-            scaleY = 0.90f
-            visibility = View.VISIBLE
-            animate().alpha(1f).scaleX(1f).scaleY(1f)
-                .setDuration(190L)
-                .setInterpolator(OvershootInterpolator(1.1f))
-                .start()
+        modeChipView?.text = modeChipLabel(newMode)
+        val showView = when (newMode) {
+            RemotePrefs.MODE_GESTURE -> swipePadView
+            RemotePrefs.MODE_CURSOR -> cursorPadView
+            else -> dpadView
+        }
+        listOfNotNull(dpadView, swipePadView, cursorPadView).forEach { v ->
+            v.animate()?.cancel()
+            if (v === showView) {
+                v.alpha = 0f
+                v.scaleX = 0.90f
+                v.scaleY = 0.90f
+                v.visibility = View.VISIBLE
+                v.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                    .setDuration(190L)
+                    .setInterpolator(OvershootInterpolator(1.1f))
+                    .start()
+            } else if (v.visibility == View.VISIBLE) {
+                v.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(110L).withEndAction {
+                    v.visibility = View.GONE
+                }.start()
+            } else {
+                v.visibility = View.GONE
+            }
         }
     }
 
@@ -757,7 +771,7 @@ class GlossyRemoteOverlay(
         refreshBadges()
 
         val modeChip = makeHeaderChip(
-            if (currentMode == RemotePrefs.MODE_GESTURE) "Swipe" else "Pad",
+            modeChipLabel(currentMode),
             accent = true
         ) { onToggleMode() }
         modeChipView = modeChip
@@ -783,6 +797,7 @@ class GlossyRemoteOverlay(
         val layoutCfg = prefs.layoutConfig
         dpadView = null
         swipePadView = null
+        cursorPadView = null
 
         fun addOverlayTopActions() {
             val visibleTop = layoutCfg.visibleTopButtons()
@@ -840,19 +855,75 @@ class GlossyRemoteOverlay(
             remoteCol.addView(wrap, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpI(6) })
         }
 
+        fun dispatchCursorClick(rightClick: Boolean) {
+            pokeIdleTimer()
+            when (prefs.engineMode) {
+                RemotePrefs.ENGINE_UNIVERSAL_HID -> RemoteTransportManager.sendUniversalHidMouseClick(rightClick)
+                RemotePrefs.ENGINE_WIFI -> RemoteTransportManager.sendWifiCursor(prefs, 0, 0, click = !rightClick, rightClick = rightClick)
+                else -> RemoteTransportManager.sendBroadcastCursor(ctx, prefs.targetPackage, 0, 0, click = !rightClick, rightClick = rightClick)
+            }
+        }
+
         fun addOverlayDpad() {
             val padSize = dpI(116)
             val padSlot = FrameLayout(ctx)
             val dpad = CircularDpadView(ctx).apply {
-                visibility = if (currentMode == RemotePrefs.MODE_GESTURE) View.GONE else View.VISIBLE
+                visibility = if (currentMode == RemotePrefs.MODE_DPAD) View.VISIBLE else View.GONE
             }
             val swipePad = SwipeTrackpadView(ctx).apply {
                 visibility = if (currentMode == RemotePrefs.MODE_GESTURE) View.VISIBLE else View.GONE
             }
+            val cursorBox = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = if (currentMode == RemotePrefs.MODE_CURSOR) View.VISIBLE else View.GONE
+                val pad = CursorTouchpadView(
+                    ctx,
+                    onCursorMove = { dx, dy ->
+                        pokeIdleTimer()
+                        val sens = prefs.cursorSensitivity
+                        val mdx = (dx * sens).toInt().coerceIn(-127, 127)
+                        val mdy = (dy * sens).toInt().coerceIn(-127, 127)
+                        if (mdx != 0 || mdy != 0) {
+                            when (prefs.engineMode) {
+                                RemotePrefs.ENGINE_UNIVERSAL_HID -> RemoteTransportManager.sendUniversalHidMouseMove(mdx, mdy)
+                                RemotePrefs.ENGINE_WIFI -> RemoteTransportManager.sendWifiCursor(prefs, mdx, mdy, false)
+                                else -> RemoteTransportManager.sendBroadcastCursor(ctx, prefs.targetPackage, mdx, mdy, false)
+                            }
+                        }
+                    },
+                    onClick = {
+                        if (prefs.hapticFeedback) this.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        dispatchCursorClick(rightClick = false)
+                    }
+                )
+                addView(pad, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dpI(4) })
+                val lrRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+                val lBtn = makeIconPill(
+                    label = "L-Click", textSp = 8f,
+                    topCol = Color.rgb(36, 58, 108), botCol = Color.rgb(18, 28, 56),
+                    strokeCol = Color.argb(165, 125, 211, 252), cornerDp = 8f
+                ) {
+                    if (prefs.hapticFeedback) it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    dispatchCursorClick(rightClick = false)
+                }
+                val rBtn = makeIconPill(
+                    label = "R-Click", textSp = 8f,
+                    topCol = Color.rgb(66, 40, 102), botCol = Color.rgb(28, 18, 52),
+                    strokeCol = Color.argb(165, 196, 181, 253), cornerDp = 8f
+                ) {
+                    if (prefs.hapticFeedback) it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    dispatchCursorClick(rightClick = true)
+                }
+                lrRow.addView(lBtn, LinearLayout.LayoutParams(0, dpI(22), 1f).apply { rightMargin = dpI(4) })
+                lrRow.addView(rBtn, LinearLayout.LayoutParams(0, dpI(22), 1f))
+                addView(lrRow, LinearLayout.LayoutParams(-1, -2))
+            }
             padSlot.addView(dpad, FrameLayout.LayoutParams(padSize, padSize, Gravity.CENTER))
             padSlot.addView(swipePad, FrameLayout.LayoutParams(padSize, padSize, Gravity.CENTER))
+            padSlot.addView(cursorBox, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, padSize, Gravity.CENTER))
             dpadView = dpad
             swipePadView = swipePad
+            cursorPadView = cursorBox
             remoteCol.addView(padSlot, LinearLayout.LayoutParams(-1, padSize).apply { bottomMargin = dpI(6) })
         }
 

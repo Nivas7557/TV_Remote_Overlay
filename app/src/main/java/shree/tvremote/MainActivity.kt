@@ -89,9 +89,15 @@ class MainActivity : Activity() {
     private lateinit var accessStatusTv: TextView
     private lateinit var targetAppTv: TextView
     private lateinit var hidDeviceTv: TextView
+    private lateinit var hidCapabilitiesTv: TextView
     private lateinit var hidStatusTv: TextView
+    private lateinit var hidA2dpWarningCard: LinearLayout
+    private lateinit var hidAutoReconnectSwitch: Switch
+    private var suppressAutoReconnectSwitch = false
     private lateinit var hidFixTipCard: LinearLayout
     private lateinit var wifiStatusTv: TextView
+    private lateinit var wifiSavedTvsLabel: TextView
+    private lateinit var wifiSavedTvsRow: LinearLayout
     private lateinit var wifiHostInput: EditText
     private lateinit var wifiPortInput: EditText
     private lateinit var wifiPairInput: EditText
@@ -409,8 +415,12 @@ class MainActivity : Activity() {
         })
 
         modeValueTv = TextView(this).apply { textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(185, 145, 255)) }
-        settingsSectionContent.addView(makeInnerCard("COMPACT PAD MODE", modeValueTv, "Switch between circular D-Pad ring or Swipe trackpad") {
-            prefs.overlayMode = if (prefs.overlayMode == RemotePrefs.MODE_DPAD) RemotePrefs.MODE_GESTURE else RemotePrefs.MODE_DPAD
+        settingsSectionContent.addView(makeInnerCard("COMPACT PAD MODE", modeValueTv, "Cycle between D-Pad ring, Swipe trackpad, and Air Mouse Cursor") {
+            prefs.overlayMode = when (prefs.overlayMode) {
+                RemotePrefs.MODE_DPAD -> RemotePrefs.MODE_GESTURE
+                RemotePrefs.MODE_GESTURE -> RemotePrefs.MODE_CURSOR
+                else -> RemotePrefs.MODE_DPAD
+            }
             refreshStatus()
         })
 
@@ -506,6 +516,38 @@ class MainActivity : Activity() {
             }
             addView(opacityValueTv, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
             addView(opacitySeek, LinearLayout.LayoutParams(-1, -2))
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+
+        // Cursor Sensitivity Slider
+        val sensValueTv = TextView(this).apply {
+            text = "Air Mouse Sensitivity: ${"%.1f".format(prefs.cursorSensitivity)}x"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(125, 211, 252))
+        }
+        val sensSeek = SeekBar(this).apply {
+            max = 29
+            progress = ((prefs.cursorSensitivity - 0.6f) * 10f).toInt().coerceIn(0, 29)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    val sens = 0.6f + p * 0.1f
+                    sensValueTv.text = "Air Mouse Sensitivity: ${"%.1f".format(sens)}x"
+                    if (fromUser) prefs.cursorSensitivity = sens
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        settingsSectionContent.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(140, 26, 34, 66))
+                cornerRadius = dpF(12f)
+                setStroke(dp(1), Color.argb(95, 130, 185, 250))
+            }
+            addView(sensValueTv, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
+            addView(sensSeek, LinearLayout.LayoutParams(-1, -2))
         }, LinearLayout.LayoutParams(-1, -2))
 
         root.addView(makeCollapsibleSection("OVERLAY & DISPLAY SETTINGS", settingsSummaryTv, settingsChevronTv, settingsSectionContent) {
@@ -808,7 +850,7 @@ class MainActivity : Activity() {
             }
         }
         card.addView(TextView(this).apply {
-            text = "MODE 2: UNIVERSAL BLUETOOTH HID (ZERO TV CODE)"
+            text = "MODE 2: UNIVERSAL BLUETOOTH HID (3-IN-1)"
             textSize = 9.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.rgb(196, 181, 253))
@@ -820,12 +862,60 @@ class MainActivity : Activity() {
             setPadding(0, dp(4), 0, dp(2))
         }
         card.addView(hidDeviceTv)
+        hidCapabilitiesTv = TextView(this).apply {
+            text = "Keyboard + 16-bit TV Keys + Air Mouse Cursor"
+            textSize = 10.5f
+            setTextColor(Color.rgb(196, 181, 253))
+            setPadding(0, 0, 0, dp(3))
+        }
+        card.addView(hidCapabilitiesTv)
         hidStatusTv = TextView(this).apply {
             textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
             setPadding(0, 0, 0, dp(8))
         }
         card.addView(hidStatusTv)
+
+        // Amber A2DP Audio Conflict Warning Banner
+        hidA2dpWarningCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(90, 217, 119, 6))
+                cornerRadius = dpF(10f)
+                setStroke(dp(1), Color.argb(200, 251, 191, 36))
+            }
+            addView(TextView(this@MainActivity).apply {
+                text = "⚠ AUDIO PROFILE DETECTED (A2DP)"
+                textSize = 9.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.rgb(254, 243, 199))
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "TV is linked as a Media Audio speaker, so phone sound plays on TV. Turn off 'Media audio' in BT Settings, or Forget & re-pair from TV → Remotes & Accessories."
+                textSize = 10.5f
+                setTextColor(Color.rgb(255, 247, 224))
+                setPadding(0, dp(3), 0, dp(6))
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "Open BT Settings to Fix"
+                textSize = 10.5f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setTextColor(Color.rgb(45, 28, 4))
+                setPadding(dp(10), dp(7), dp(10), dp(7))
+                background = makeSelectableBg(Color.rgb(251, 191, 36), Color.rgb(217, 119, 6), Color.argb(220, 255, 255, 255), 8f)
+                setOnClickListener {
+                    try {
+                        startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                    } catch (_: Exception) {
+                        Toast.makeText(this@MainActivity, "Open Android Bluetooth Settings", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }, LinearLayout.LayoutParams(-1, -2))
+        }
+        card.addView(hidA2dpWarningCard, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
 
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row1.addView(makeActionPill("1. Make Discoverable", false) {
@@ -845,6 +935,44 @@ class MainActivity : Activity() {
                 BluetoothHidController.connect(this, prefs.hidDeviceAddress, prefs.hidDeviceName)
             }
         }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+
+        // Auto-Reconnect Toggle Row
+        hidAutoReconnectSwitch = Switch(this).apply {
+            isChecked = prefs.autoReconnectHid
+            showText = false
+            setOnCheckedChangeListener { _, checked ->
+                if (!suppressAutoReconnectSwitch) {
+                    prefs.autoReconnectHid = checked
+                }
+            }
+        }
+        val autoReconRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(8), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(95, 22, 26, 62))
+                cornerRadius = dpF(10f)
+                setStroke(dp(1), Color.argb(90, 167, 139, 250))
+            }
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(TextView(this@MainActivity).apply {
+                    text = "Auto-Reconnect on Key Press"
+                    textSize = 11f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = "Wakes paired TV HID link automatically"
+                    textSize = 9.5f
+                    setTextColor(Color.argb(180, 210, 200, 255))
+                })
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
+            addView(hidAutoReconnectSwitch, LinearLayout.LayoutParams(-2, -2))
+            setOnClickListener { hidAutoReconnectSwitch.isChecked = !hidAutoReconnectSwitch.isChecked }
+        }
+        card.addView(autoReconRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
 
         val fixRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         fixRow.addView(makeActionPill("BT Settings", false) {
@@ -869,7 +997,7 @@ class MainActivity : Activity() {
                 setStroke(dp(1), Color.argb(180, 255, 140, 155))
             }
             addView(TextView(this@MainActivity).apply {
-                text = "FIX INSTANT DISCONNECT (3 STEPS)"
+                text = "FIX INSTANT DISCONNECT / AUDIO MODE (3 STEPS)"
                 textSize = 9.5f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.rgb(255, 200, 206))
@@ -901,7 +1029,7 @@ class MainActivity : Activity() {
             }
         }
         card.addView(TextView(this).apply {
-            text = "MODE 3: WI-FI TV BRIDGE (MANUAL PAIRING)"
+            text = "MODE 3: WI-FI TV BRIDGE v2 (AUTO-DISCOVERY)"
             textSize = 9.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.rgb(125, 240, 255))
@@ -909,9 +1037,29 @@ class MainActivity : Activity() {
         wifiStatusTv = TextView(this).apply {
             textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(4), 0, dp(6))
+            setPadding(0, dp(4), 0, dp(4))
         }
         card.addView(wifiStatusTv)
+
+        wifiSavedTvsLabel = TextView(this).apply {
+            text = "SAVED RECENT TVS (TAP TO CONNECT • HOLD TO REMOVE)"
+            textSize = 9f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.argb(175, 165, 215, 240))
+            setPadding(0, dp(2), 0, dp(4))
+            visibility = View.GONE
+        }
+        card.addView(wifiSavedTvsLabel)
+        wifiSavedTvsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val savedScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(wifiSavedTvsRow)
+        }
+        card.addView(savedScroll, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
 
         val inputRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         wifiHostInput = EditText(this).apply {
@@ -949,19 +1097,62 @@ class MainActivity : Activity() {
         val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         btnRow.addView(makeActionPill("Connect", true, RemotePrefs.ENGINE_WIFI) {
             saveWifiInputs()
-            RemoteTransportManager.connectWifi(prefs.wifiHost, prefs.wifiPort, prefs.wifiPairCode)
+            RemoteTransportManager.connectWifi(prefs.wifiHost, prefs.wifiPort, prefs.wifiPairCode, this)
         }, LinearLayout.LayoutParams(0, -2, 1.0f).apply { rightMargin = dp(4) })
-        btnRow.addView(makeActionPill("🔍 Scan", false) {
+        btnRow.addView(makeActionPill("Auto Scan", false) {
             saveWifiInputs()
             showScanWifiTvDialog()
-        }, LinearLayout.LayoutParams(0, -2, 0.9f).apply { rightMargin = dp(4) })
+        }, LinearLayout.LayoutParams(0, -2, 1.0f).apply { rightMargin = dp(4) })
         btnRow.addView(makeActionPill("TV Code", false) {
             showTvBridgeCodeDialog()
-        }, LinearLayout.LayoutParams(0, -2, 0.9f))
+        }, LinearLayout.LayoutParams(0, -2, 0.85f))
         card.addView(btnRow)
+
+        card.addView(TextView(this).apply {
+            text = "Works on Wi-Fi Router & Phone Hotspot (mDNS + Port 7079)."
+            textSize = 10f
+            setTextColor(Color.argb(165, 180, 222, 245))
+            setPadding(0, dp(6), 0, 0)
+        })
 
         box.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         return box
+    }
+
+    private fun refreshSavedWifiTvs() {
+        if (!::wifiSavedTvsRow.isInitialized) return
+        val saved = prefs.getSavedWifiTvs()
+        wifiSavedTvsRow.removeAllViews()
+        if (saved.isEmpty()) {
+            wifiSavedTvsLabel.visibility = View.GONE
+            return
+        }
+        wifiSavedTvsLabel.visibility = View.VISIBLE
+        saved.forEach { tv ->
+            val chip = TextView(this).apply {
+                text = "${tv.name} • ${tv.host}:${tv.port}"
+                textSize = 10.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.rgb(205, 245, 255))
+                setPadding(dp(10), dp(7), dp(10), dp(7))
+                background = makeSelectableBg(Color.rgb(20, 52, 82), Color.rgb(12, 32, 54), Color.argb(145, 0, 229, 255), 10f)
+                setOnClickListener {
+                    wifiHostInput.setText(tv.host)
+                    wifiPortInput.setText(tv.port.toString())
+                    wifiPairInput.setText(tv.pairCode)
+                    saveWifiInputs()
+                    RemoteTransportManager.connectWifi(tv.host, tv.port, tv.pairCode, this@MainActivity)
+                }
+                setOnLongClickListener {
+                    prefs.removeSavedWifiTv(tv.host, tv.port)
+                    Toast.makeText(this@MainActivity, "Removed ${tv.name}", Toast.LENGTH_SHORT).show()
+                    refreshSavedWifiTvs()
+                    true
+                }
+            }
+            attachPressBounce(chip, 0.94f)
+            wifiSavedTvsRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
+        }
     }
 
     private fun makeTabButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
@@ -1089,17 +1280,25 @@ class MainActivity : Activity() {
             engine == RemotePrefs.ENGINE_BROADCAST ->
                 readinessBannerTv.text = "Gboard stays untouched • Ready for TvRemoteBridge.kt testing."
             engine == RemotePrefs.ENGINE_UNIVERSAL_HID ->
-                readinessBannerTv.text = "Controls Home, YouTube, Netflix & Volume with zero TV code."
+                readinessBannerTv.text = "3-in-1 BT HID: Keyboard + TV Keys + Air Mouse Cursor (no TV app)."
             else ->
-                readinessBannerTv.text = "Enter TV IP, Port & PIN below for two-way auto-keyboard."
+                readinessBannerTv.text = "Tap Auto Scan to discover TVs on Wi-Fi or Hotspot (port 7079)."
         }
 
         val enabled = prefs.isSimulatorEnabled
         simToggleTv.text = if (enabled) "● ON (Overlay Active)" else "○ OFF (Paused)"
         simToggleTv.setTextColor(if (enabled) Color.rgb(74, 240, 162) else Color.rgb(255, 165, 110))
 
-        val padShort = if (prefs.overlayMode == RemotePrefs.MODE_DPAD) "D-Pad" else "Swipe"
-        modeValueTv.text = if (prefs.overlayMode == RemotePrefs.MODE_DPAD) "Circular D-Pad Ring (▲ ▼ ◀ ▶ OK)" else "Swipe Gesture Trackpad"
+        val padShort = when (prefs.overlayMode) {
+            RemotePrefs.MODE_GESTURE -> "Swipe"
+            RemotePrefs.MODE_CURSOR -> "Cursor"
+            else -> "D-Pad"
+        }
+        modeValueTv.text = when (prefs.overlayMode) {
+            RemotePrefs.MODE_GESTURE -> "Swipe Gesture Trackpad"
+            RemotePrefs.MODE_CURSOR -> "Air Mouse / Cursor Pad"
+            else -> "Circular D-Pad Ring (▲ ▼ ◀ ▶ OK)"
+        }
         qwertyDefaultTv.text = if (prefs.overlayExpandedQwerty) "Expanded (Keyboard open below Play)" else "Compact (Tap Open Keyboard on remote)"
         autoQwertyTv.text = if (prefs.autoQwertyOnTextFocus) "● ON (Auto-Switch on Search / EditText)" else "○ OFF (Manual Toggle Only)"
         autoQwertyTv.setTextColor(if (prefs.autoQwertyOnTextFocus) Color.rgb(74, 240, 162) else Color.rgb(180, 195, 220))
@@ -1149,6 +1348,14 @@ class MainActivity : Activity() {
         disconnectTvBtn.visibility = if (RemoteTransportManager.isExternalConnected(prefs.engineMode)) View.VISIBLE else View.GONE
 
         hidDeviceTv.text = if (prefs.hidDeviceName.isNotBlank()) "Paired TV: ${prefs.hidDeviceName}" else "No TV Selected yet"
+        if (::hidCapabilitiesTv.isInitialized) {
+            val tx = BluetoothHidController.txPacketCount
+            hidCapabilitiesTv.text = if (BluetoothHidController.isConnected() && tx > 0) {
+                "Keyboard + TV Keys + Air Mouse • Sent: $tx reports"
+            } else {
+                "Keyboard + 16-bit TV Keys + Air Mouse Cursor"
+            }
+        }
         hidStatusTv.text = "Status: ${BluetoothHidController.status}"
         hidStatusTv.setTextColor(
             when {
@@ -1157,12 +1364,30 @@ class MainActivity : Activity() {
                 else -> Color.rgb(255, 195, 95)
             }
         )
+        if (::hidA2dpWarningCard.isInitialized) {
+            hidA2dpWarningCard.visibility = if (BluetoothHidController.isA2dpAudioConflict) View.VISIBLE else View.GONE
+        }
+        if (::hidAutoReconnectSwitch.isInitialized && hidAutoReconnectSwitch.isChecked != prefs.autoReconnectHid) {
+            suppressAutoReconnectSwitch = true
+            hidAutoReconnectSwitch.isChecked = prefs.autoReconnectHid
+            suppressAutoReconnectSwitch = false
+        }
         if (::hidFixTipCard.isInitialized) {
             hidFixTipCard.visibility = if (BluetoothHidController.lastFailureNeedsRepair) View.VISIBLE else View.GONE
         }
 
-        wifiStatusTv.text = "Status: ${RemoteTransportManager.wifiStatus}"
-        wifiStatusTv.setTextColor(if (RemoteTransportManager.isWifiConnected()) Color.rgb(74, 240, 162) else Color.rgb(255, 195, 95))
+        val pingSuffix = if (RemoteTransportManager.isWifiConnected() && RemoteTransportManager.wifiPingMs >= 0) {
+            " • ${RemoteTransportManager.wifiPingMs}ms"
+        } else ""
+        wifiStatusTv.text = "Status: ${RemoteTransportManager.wifiStatus}$pingSuffix"
+        wifiStatusTv.setTextColor(
+            when {
+                RemoteTransportManager.wifiAuthFailed -> Color.rgb(255, 132, 148)
+                RemoteTransportManager.isWifiConnected() -> Color.rgb(74, 240, 162)
+                else -> Color.rgb(255, 195, 95)
+            }
+        )
+        refreshSavedWifiTvs()
     }
 
     private fun ensureBtConnectPermissionAndPick() {
@@ -1194,13 +1419,28 @@ class MainActivity : Activity() {
 
     @SuppressLint("MissingPermission")
     private fun makePhoneDiscoverable() {
+        val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = bm?.adapter
+        if (adapter == null) {
+            Toast.makeText(this, "Bluetooth is not available on this phone.", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!adapter.isEnabled) {
+            try {
+                startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                Toast.makeText(this, "Turn ON Bluetooth, then tap '1. Make Discoverable' again.", Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {
+                Toast.makeText(this, "Turn ON Bluetooth in Settings first.", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
         BluetoothHidController.ensureRegistered(this)
         val discoverIntent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
-            putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 120)
+            putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 180)
         }
         try {
             startActivity(discoverIntent)
-            Toast.makeText(this, "On your TV: Settings → Remotes & Accessories → Add accessory & pick this phone!", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "On your TV: Remotes & Accessories → Add accessory → pick this phone!", Toast.LENGTH_LONG).show()
         } catch (e: Exception) {
             Toast.makeText(this, "Enable Bluetooth first: ${e.message ?: "Error"}", Toast.LENGTH_LONG).show()
         }
@@ -1214,18 +1454,22 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Turn ON Bluetooth and pair your TV first.", Toast.LENGTH_LONG).show()
             return
         }
-        val paired = try {
+        val pairedRaw = try {
             adapter.bondedDevices?.toList().orEmpty()
         } catch (_: SecurityException) {
             emptyList()
         }
-        if (paired.isEmpty()) {
+        if (pairedRaw.isEmpty()) {
             Toast.makeText(this, "No paired Bluetooth TV found. Tap '1. Make Discoverable' and pair from TV settings.", Toast.LENGTH_LONG).show()
             return
         }
+        val paired = pairedRaw.sortedByDescending { BluetoothHidController.isLikelyTvDevice(it) }
         val labels = paired.map {
             val name = try { it.name } catch (_: SecurityException) { "TV Device" } ?: "TV Device"
-            "$name\n(${it.address})"
+            val cls = BluetoothHidController.describeDeviceClass(it)
+            val sel = if (it.address.equals(prefs.hidDeviceAddress, ignoreCase = true)) "  (Selected)" else ""
+            val tvTag = if (BluetoothHidController.isLikelyTvDevice(it)) "★ " else ""
+            "$tvTag$name$sel\n$cls • ${it.address}"
         }.toTypedArray()
 
         AlertDialog.Builder(this)
@@ -1238,6 +1482,7 @@ class MainActivity : Activity() {
                 BluetoothHidController.connect(this, dev.address, name)
                 refreshStatus()
             }
+            .setNegativeButton("Cancel", null)
             .show()
     }
 
@@ -1265,38 +1510,111 @@ class MainActivity : Activity() {
     }
 
     private fun showScanWifiTvDialog() {
-        val progressDialog = AlertDialog.Builder(this)
-            .setTitle("Scanning Local Wi-Fi...")
-            .setMessage("Searching for active TVs on your Wi-Fi network (ports 6464, 5555, 8008)...")
-            .setCancelable(false)
+        val foundList = mutableListOf<RemoteTransportManager.DiscoveredTv>()
+        val displayItems = mutableListOf<String>()
+        val adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, displayItems)
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(8))
+        }
+        val statusHeader = TextView(this).apply {
+            text = "Scanning Wi-Fi & Hotspot (mDNS + Port 7079)..."
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(0, 145, 190))
+            setPadding(0, 0, 0, dp(8))
+        }
+        val listView = ListView(this).apply {
+            this.adapter = adapter
+        }
+        container.addView(statusHeader, LinearLayout.LayoutParams(-1, -2))
+        container.addView(listView, LinearLayout.LayoutParams(-1, dp(290)))
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Discover Wi-Fi TVs")
+            .setView(container)
+            .setNegativeButton("Close") { _, _ ->
+                RemoteTransportManager.cancelWifiScan()
+            }
             .create()
 
-        val foundList = mutableListOf<Pair<String, Int>>()
-        progressDialog.show()
+        dialog.setOnDismissListener {
+            RemoteTransportManager.cancelWifiScan()
+        }
 
-        RemoteTransportManager.scanLocalTvNetwork(this,
-            onDeviceFound = { host, port ->
-                foundList.add(host to port)
-            },
-            onScanFinished = { _ ->
-                runOnUiThread {
-                    if (progressDialog.isShowing) progressDialog.dismiss()
-                    if (foundList.isEmpty()) {
-                        Toast.makeText(this, "No TVs found on local Wi-Fi. Enter IP manually or check connection.", Toast.LENGTH_LONG).show()
-                    } else {
-                        val items = foundList.map { "📺 TV at ${it.first}:${it.second}" }.toTypedArray()
-                        AlertDialog.Builder(this)
-                            .setTitle("Discovered TVs (${foundList.size})")
-                            .setItems(items) { _, which ->
-                                val selected = foundList[which]
-                                wifiHostInput.setText(selected.first)
-                                wifiPortInput.setText(selected.second.toString())
-                                saveWifiInputs()
-                                RemoteTransportManager.connectWifi(selected.first, selected.second, prefs.wifiPairCode)
-                            }
-                            .setNegativeButton("Cancel", null)
-                            .show()
+        fun formatEntry(tv: RemoteTransportManager.DiscoveredTv): String {
+            val tag = if (tv.isDirectBridge) "★ " else ""
+            return "$tag${tv.name}\n${tv.host}:${tv.port} • ${tv.source} • ${tv.badgeLabel}"
+        }
+
+        fun refreshList() {
+            foundList.sortWith(compareBy<RemoteTransportManager.DiscoveredTv> {
+                if (it.isDirectBridge) 0 else 1
+            }.thenBy { it.name.lowercase() })
+            displayItems.clear()
+            foundList.forEach { displayItems.add(formatEntry(it)) }
+            adapter.notifyDataSetChanged()
+        }
+
+        listView.setOnItemClickListener { _, _, position, _ ->
+            if (position !in foundList.indices) return@setOnItemClickListener
+            val selected = foundList[position]
+            RemoteTransportManager.cancelWifiScan()
+            dialog.dismiss()
+            if (selected.isDirectBridge) {
+                wifiHostInput.setText(selected.host)
+                wifiPortInput.setText(selected.port.toString())
+                saveWifiInputs()
+                RemoteTransportManager.connectWifi(selected.host, selected.port, prefs.wifiPairCode, this)
+            } else {
+                val reason = when (selected.kind) {
+                    RemoteTransportManager.DiscoveredKind.NATIVE_ATV ->
+                        "${selected.name} (${selected.host}:${selected.port}) uses Android TV Remote v2 TLS pairing.\n\nDirect control without TLS certificates isn't possible on this port. Use Universal BT HID (zero TV app) or run TvRemoteBridge.kt v2 inside your TV app."
+                    RemoteTransportManager.DiscoveredKind.CAST ->
+                        "${selected.name} (${selected.host}:${selected.port}) exposes a Cast info port (not a D-Pad remote bridge).\n\nFor instant full remote control with zero TV app, switch to Universal BT HID."
+                    else ->
+                        "${selected.name} (${selected.host}:${selected.port}) is an ADB debug port (requires ADB authentication).\n\nUse Universal BT HID or TvRemoteBridge.kt v2 (port 7079) for remote control."
+                }
+                AlertDialog.Builder(this)
+                    .setTitle(selected.badgeLabel)
+                    .setMessage(reason)
+                    .setPositiveButton("Use BT HID") { _, _ ->
+                        selectEngineTab(RemotePrefs.ENGINE_UNIVERSAL_HID)
                     }
+                    .setNeutralButton("TV Code (v2)") { _, _ ->
+                        showTvBridgeCodeDialog()
+                    }
+                    .setNegativeButton("Fill IP Anyway") { _, _ ->
+                        wifiHostInput.setText(selected.host)
+                        wifiPortInput.setText(selected.port.toString())
+                        saveWifiInputs()
+                    }
+                    .show()
+            }
+        }
+
+        dialog.show()
+
+        RemoteTransportManager.scanLocalTvNetwork(
+            this,
+            onDeviceFound = { tv ->
+                if (!dialog.isShowing) return@scanLocalTvNetwork
+                val existingIdx = foundList.indexOfFirst { it.uniqueKey == tv.uniqueKey }
+                if (existingIdx >= 0) {
+                    foundList[existingIdx] = tv
+                } else {
+                    foundList.add(tv)
+                }
+                refreshList()
+                statusHeader.text = "Scanning... Found ${foundList.size} device(s)"
+            },
+            onScanFinished = { total ->
+                if (!dialog.isShowing) return@scanLocalTvNetwork
+                statusHeader.text = if (total == 0) {
+                    "No TV found. Check same Wi-Fi/Hotspot or use TV Code / BT HID."
+                } else {
+                    "Scan complete • $total device(s) found. Tap to select."
                 }
             }
         )

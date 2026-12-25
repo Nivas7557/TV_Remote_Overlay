@@ -97,6 +97,78 @@ class RemotePrefs(private val ctx: Context) {
             prefs.edit().putString("bt_addr", value).apply()
         }
 
+    var autoReconnectHid: Boolean
+        get() = prefs.getBoolean("bt_auto_reconnect", true)
+        set(value) {
+            prefs.edit().putBoolean("bt_auto_reconnect", value).apply()
+        }
+
+    var cursorSensitivity: Float
+        get() = prefs.getFloat("cursor_sensitivity", 1.6f).coerceIn(0.6f, 3.5f)
+        set(value) {
+            prefs.edit().putFloat("cursor_sensitivity", value.coerceIn(0.6f, 3.5f)).apply()
+        }
+
+    data class SavedWifiTv(val name: String, val host: String, val port: Int, val pairCode: String)
+
+    fun getSavedWifiTvs(): List<SavedWifiTv> {
+        val raw = prefs.getString("saved_wifi_tvs_json", null) ?: return emptyList()
+        return try {
+            val arr = org.json.JSONArray(raw)
+            val list = mutableListOf<SavedWifiTv>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val host = o.optString("host").trim()
+                val port = o.optInt("port", DEFAULT_WIFI_PORT)
+                if (host.isEmpty()) continue
+                list.add(
+                    SavedWifiTv(
+                        name = o.optString("name").ifBlank { host },
+                        host = host,
+                        port = port.coerceIn(1, 65535),
+                        pairCode = o.optString("pin").trim()
+                    )
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun rememberWifiTv(name: String, host: String, port: Int, pairCode: String) {
+        val h = host.trim()
+        if (h.isEmpty()) return
+        val existing = getSavedWifiTvs().toMutableList()
+        existing.removeAll { it.host == h && it.port == port }
+        existing.add(0, SavedWifiTv(name.ifBlank { h }, h, port.coerceIn(1, 65535), pairCode.trim()))
+        val trimmed = existing.take(5)
+        val arr = org.json.JSONArray()
+        trimmed.forEach { tv ->
+            arr.put(org.json.JSONObject().apply {
+                put("name", tv.name)
+                put("host", tv.host)
+                put("port", tv.port)
+                put("pin", tv.pairCode)
+            })
+        }
+        prefs.edit().putString("saved_wifi_tvs_json", arr.toString()).apply()
+    }
+
+    fun removeSavedWifiTv(host: String, port: Int) {
+        val kept = getSavedWifiTvs().filterNot { it.host == host && it.port == port }
+        val arr = org.json.JSONArray()
+        kept.forEach { tv ->
+            arr.put(org.json.JSONObject().apply {
+                put("name", tv.name)
+                put("host", tv.host)
+                put("port", tv.port)
+                put("pin", tv.pairCode)
+            })
+        }
+        prefs.edit().putString("saved_wifi_tvs_json", arr.toString()).apply()
+    }
+
     var overlayOpacity: Int
         get() = prefs.getInt("overlay_opacity", 92).coerceIn(35, 100)
         set(value) {
