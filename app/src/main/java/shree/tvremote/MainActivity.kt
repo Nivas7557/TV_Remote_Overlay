@@ -28,7 +28,9 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
+import android.animation.LayoutTransition
 import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 
@@ -71,7 +73,11 @@ class MainActivity : Activity() {
     private lateinit var qwertyDefaultTv: TextView
     private lateinit var autoQwertyTv: TextView
     private lateinit var overlayScaleTv: TextView
+    private lateinit var colorfulToggleTv: TextView
+    private lateinit var colorfulSwitch: Switch
+    private lateinit var rootScroll: ScrollView
     private lateinit var launchTargetBtn: View
+    private var suppressColorfulSwitch = false
 
     private val transportStatusListener: () -> Unit = { refreshConnectionStatuses() }
 
@@ -122,7 +128,8 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.rgb(12, 18, 38), Color.rgb(6, 10, 22))
+                if (prefs.isColorfulTheme) intArrayOf(Color.rgb(20, 16, 48), Color.rgb(8, 12, 28))
+                else intArrayOf(Color.rgb(12, 18, 38), Color.rgb(6, 10, 22))
             )
             setOnApplyWindowInsetsListener { v, insets ->
                 @Suppress("DEPRECATION")
@@ -130,9 +137,16 @@ class MainActivity : Activity() {
                 insets
             }
         }
+        rootScroll = scroll
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(18), dp(18), dp(28))
+            layoutTransition = LayoutTransition().apply {
+                enableTransitionType(LayoutTransition.CHANGING)
+                enableTransitionType(LayoutTransition.APPEARING)
+                enableTransitionType(LayoutTransition.DISAPPEARING)
+                setDuration(180L)
+            }
         }
 
         root.addView(TextView(this).apply {
@@ -264,10 +278,59 @@ class MainActivity : Activity() {
         })
 
         overlayScaleTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(165, 215, 255)) }
-        root.addView(makeGlossyCard("OVERLAY SIZE SCALE", overlayScaleTv, "Drag bottom-right corner handle (◢) on overlay to resize (70% - 145%). Tap to reset 100%.") {
+        root.addView(makeGlossyCard("OVERLAY SIZE SCALE", overlayScaleTv, "Drag bottom-right corner handle (◢) on overlay to resize (65% - 150%). Auto-expands large when Keypad opens. Tap to reset 100%.") {
             prefs.overlayScale = 1.0f
             refreshStatus()
         })
+
+        // Interface Colorful ON/OFF Switch Card (compact slider toggle)
+        colorfulToggleTv = TextView(this).apply {
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        colorfulSwitch = Switch(this).apply {
+            isChecked = prefs.isColorfulTheme
+            showText = false
+            setOnCheckedChangeListener { _, checked ->
+                if (!suppressColorfulSwitch && prefs.isColorfulTheme != checked) {
+                    prefs.isColorfulTheme = checked
+                    refreshStatus()
+                }
+            }
+        }
+        val colorfulCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(13), dp(14), dp(13))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.rgb(34, 28, 72), Color.rgb(16, 24, 52))
+            ).apply {
+                cornerRadius = dpF(18f)
+                setStroke(dp(1), Color.argb(150, 0, 220, 255))
+            }
+            val textCol = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(TextView(this@MainActivity).apply {
+                    text = "INTERFACE COLORFUL"
+                    textSize = 10f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.rgb(165, 190, 230))
+                })
+                addView(colorfulToggleTv, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(3); bottomMargin = dp(3) })
+                addView(TextView(this@MainActivity).apply {
+                    text = "ON: Vibrant neon TV remote • OFF: Classic dark slate"
+                    textSize = 11f
+                    setTextColor(Color.argb(180, 210, 225, 245))
+                })
+            }
+            addView(textCol, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(10) })
+            addView(colorfulSwitch, LinearLayout.LayoutParams(-2, -2))
+            setOnClickListener {
+                colorfulSwitch.isChecked = !colorfulSwitch.isChecked
+            }
+        }
+        root.addView(colorfulCard, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
 
         val opacityValueTv = TextView(this).apply {
             text = "${prefs.overlayOpacity}%"
@@ -660,6 +723,22 @@ class MainActivity : Activity() {
         autoQwertyTv.setTextColor(if (prefs.autoQwertyOnTextFocus) Color.rgb(88, 245, 165) else Color.rgb(180, 195, 220))
 
         overlayScaleTv.text = "${(prefs.overlayScale * 100).toInt()}% Scale (Tap to Reset 100%)"
+
+        val isColorful = prefs.isColorfulTheme
+        colorfulToggleTv.text = if (isColorful) "● ON (Vibrant Neon Remote)" else "○ OFF (Classic Dark Slate)"
+        colorfulToggleTv.setTextColor(if (isColorful) Color.rgb(0, 242, 254) else Color.rgb(190, 200, 220))
+        if (::colorfulSwitch.isInitialized && colorfulSwitch.isChecked != isColorful) {
+            suppressColorfulSwitch = true
+            colorfulSwitch.isChecked = isColorful
+            suppressColorfulSwitch = false
+        }
+        if (::rootScroll.isInitialized) {
+            rootScroll.background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                if (isColorful) intArrayOf(Color.rgb(20, 16, 48), Color.rgb(8, 12, 28))
+                else intArrayOf(Color.rgb(12, 18, 38), Color.rgb(6, 10, 22))
+            )
+        }
 
         if (prefs.isGlobalTarget()) {
             targetAppTv.text = "All Apps (Global Mode)"

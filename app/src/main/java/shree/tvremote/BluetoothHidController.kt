@@ -398,6 +398,12 @@ object BluetoothHidController {
             KeyEvent.KEYCODE_ESCAPE -> 0x29
             KeyEvent.KEYCODE_DEL -> 0x2A
             KeyEvent.KEYCODE_SPACE -> 0x2C
+            KeyEvent.KEYCODE_CHANNEL_UP,
+            KeyEvent.KEYCODE_PAGE_UP -> 0x4B.toByte() // Page Up / Channel Up
+            KeyEvent.KEYCODE_CHANNEL_DOWN,
+            KeyEvent.KEYCODE_PAGE_DOWN -> 0x4E.toByte() // Page Down / Channel Down
+            KeyEvent.KEYCODE_TV_INPUT -> 0x3F.toByte() // F6 / Input
+            KeyEvent.KEYCODE_SETTINGS -> 0x40.toByte() // F7 / Settings
             else -> return false
         }
         sendKeyboardReport(0, hidUsage, if (longPress) 550L else 35L)

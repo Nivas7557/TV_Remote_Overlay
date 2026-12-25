@@ -104,16 +104,27 @@ class RemotePrefs(private val ctx: Context) {
         }
 
     var overlayScale: Float
-        get() = prefs.getFloat("overlay_scale", 1.0f).coerceIn(0.70f, 1.45f)
+        get() = prefs.getFloat("overlay_scale", 1.0f).coerceIn(0.65f, 1.50f)
         set(value) {
-            prefs.edit().putFloat("overlay_scale", value.coerceIn(0.70f, 1.45f)).apply()
+            prefs.edit().putFloat("overlay_scale", value.coerceIn(0.65f, 1.50f)).apply()
             notifyStateChanged()
         }
+
+    fun setOverlayScaleSilent(value: Float) {
+        prefs.edit().putFloat("overlay_scale", value.coerceIn(0.65f, 1.50f)).apply()
+    }
 
     var autoQwertyOnTextFocus: Boolean
         get() = prefs.getBoolean("auto_qwerty_focus", true)
         set(value) {
             prefs.edit().putBoolean("auto_qwerty_focus", value).apply()
+        }
+
+    var isColorfulTheme: Boolean
+        get() = prefs.getBoolean("colorful_theme", true)
+        set(value) {
+            prefs.edit().putBoolean("colorful_theme", value).apply()
+            notifyStateChanged()
         }
 
     var hapticFeedback: Boolean

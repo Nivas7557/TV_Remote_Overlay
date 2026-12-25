@@ -257,6 +257,14 @@ class RemoteAccessibilityService : AccessibilityService() {
         GlossyRemoteOverlay.RemoteAction.HOME -> KeyEvent.KEYCODE_HOME
         GlossyRemoteOverlay.RemoteAction.MENU -> KeyEvent.KEYCODE_MENU
         GlossyRemoteOverlay.RemoteAction.PLAY_PAUSE -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+        GlossyRemoteOverlay.RemoteAction.VOL_UP -> KeyEvent.KEYCODE_VOLUME_UP
+        GlossyRemoteOverlay.RemoteAction.VOL_DOWN -> KeyEvent.KEYCODE_VOLUME_DOWN
+        GlossyRemoteOverlay.RemoteAction.MUTE -> KeyEvent.KEYCODE_VOLUME_MUTE
+        GlossyRemoteOverlay.RemoteAction.CH_UP -> KeyEvent.KEYCODE_CHANNEL_UP
+        GlossyRemoteOverlay.RemoteAction.CH_DOWN -> KeyEvent.KEYCODE_CHANNEL_DOWN
+        GlossyRemoteOverlay.RemoteAction.POWER -> KeyEvent.KEYCODE_POWER
+        GlossyRemoteOverlay.RemoteAction.INPUT -> KeyEvent.KEYCODE_TV_INPUT
+        GlossyRemoteOverlay.RemoteAction.SETTINGS -> KeyEvent.KEYCODE_SETTINGS
     }
 
     private fun performTextInput(text: String) {
