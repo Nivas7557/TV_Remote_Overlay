@@ -155,6 +155,13 @@ class RemotePrefs(private val ctx: Context) {
             notifyStateChanged()
         }
 
+    var layoutConfig: RemoteLayoutData
+        get() = RemoteLayoutConfig.fromJson(prefs.getString("remote_layout_json", null))
+        set(value) {
+            prefs.edit().putString("remote_layout_json", RemoteLayoutConfig.toJson(value)).apply()
+            notifyStateChanged()
+        }
+
     fun isGlobalTarget(): Boolean = targetPackage == TARGET_ALL || targetPackage.isBlank()
 
     private fun notifyStateChanged() {

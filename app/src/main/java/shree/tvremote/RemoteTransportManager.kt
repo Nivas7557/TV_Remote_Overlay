@@ -45,11 +45,16 @@ object RemoteTransportManager {
     var remoteTextFieldFocused: Boolean = false
         private set
 
+    @Volatile
+    var tvInstalledApps: List<Pair<String, String>> = emptyList()
+        private set
+
     private var wifiSocket: Socket? = null
     private var wifiWriter: BufferedWriter? = null
 
     private val statusListeners = LinkedHashSet<() -> Unit>()
     private val textFocusListeners = LinkedHashSet<(Boolean) -> Unit>()
+    private val tvAppsListeners = LinkedHashSet<(List<Pair<String, String>>) -> Unit>()
 
     init {
         BluetoothHidController.setStatusCallback {
@@ -71,6 +76,21 @@ object RemoteTransportManager {
 
     fun removeTextFocusListener(listener: (Boolean) -> Unit) {
         textFocusListeners.remove(listener)
+    }
+
+    fun addTvAppsListener(listener: (List<Pair<String, String>>) -> Unit) {
+        tvAppsListeners.add(listener)
+    }
+
+    fun removeTvAppsListener(listener: (List<Pair<String, String>>) -> Unit) {
+        tvAppsListeners.remove(listener)
+    }
+
+    private fun notifyTvAppsLoaded(apps: List<Pair<String, String>>) {
+        tvInstalledApps = apps
+        mainHandler.post {
+            tvAppsListeners.toList().forEach { it(apps) }
+        }
     }
 
     private fun notifyStatusChanged() {
@@ -252,6 +272,7 @@ object RemoteTransportManager {
         wifiSocket = null
         connectedTvName = ""
         connectedTvPackage = ""
+        tvInstalledApps = emptyList()
     }
 
     private fun startWifiReadLoop(stream: InputStream) {
@@ -264,6 +285,20 @@ object RemoteTransportManager {
                             connectedTvName = parts.getOrNull(1)?.trim().orEmpty()
                             connectedTvPackage = parts.getOrNull(2)?.trim().orEmpty()
                             notifyStatusChanged()
+                        }
+                        line.startsWith("APPS:") -> {
+                            val payload = line.removePrefix("APPS:").trim()
+                            val parsed = if (payload.isEmpty()) emptyList() else payload
+                                .split(";")
+                                .mapNotNull { entry ->
+                                    val idx = entry.lastIndexOf('|')
+                                    if (idx <= 0 || idx >= entry.lastIndex) null
+                                    else entry.substring(0, idx).trim() to entry.substring(idx + 1).trim()
+                                }
+                                .filter { it.first.isNotEmpty() && it.second.isNotEmpty() }
+                                .distinctBy { it.second }
+                                .sortedBy { it.first.lowercase() }
+                            notifyTvAppsLoaded(parsed)
                         }
                         line == "FOCUS:TEXT_ON" -> notifyTextFocus(true)
                         line == "FOCUS:TEXT_OFF" -> notifyTextFocus(false)
@@ -278,6 +313,10 @@ object RemoteTransportManager {
                 }
             }
         }
+    }
+
+    fun requestWifiAppList(prefs: RemotePrefs) {
+        sendWifiRaw(prefs, "LIST_APPS\n")
     }
 
     fun sendWifiLaunchApp(prefs: RemotePrefs, appPackage: String, label: String) {
@@ -500,6 +539,27 @@ object TvRemoteBridge {
                     return@forEachLine
                 }
                 if (!authorized) return@forEachLine
+                if (line == "LIST_APPS") {
+                    pool.execute {
+                        try {
+                            val pm = activity.packageManager
+                            val leanback = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER), 0)
+                            val mobile = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                            val encoded = (leanback + mobile)
+                                .map { ri ->
+                                    val label = ri.loadLabel(pm).toString().replace("|", " ").replace(";", " ").trim()
+                                    val pkg = ri.activityInfo.packageName
+                                    label.ifEmpty { pkg } to pkg
+                                }
+                                .distinctBy { it.second }
+                                .sortedBy { it.first.lowercase() }
+                                .joinToString(";") { "${'$'}{it.first}|${'$'}{it.second}" }
+                            writer.write("APPS:${'$'}encoded\n")
+                            writer.flush()
+                        } catch (_: Exception) {}
+                    }
+                    return@forEachLine
+                }
                 if (line.startsWith("APP:")) {
                     val pkg = line.removePrefix("APP:").trim()
                     if (pkg.isNotEmpty()) {

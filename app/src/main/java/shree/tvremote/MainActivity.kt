@@ -99,6 +99,7 @@ class MainActivity : Activity() {
     private lateinit var qwertyDefaultTv: TextView
     private lateinit var autoQwertyTv: TextView
     private lateinit var overlayScaleTv: TextView
+    private lateinit var layoutSummaryTv: TextView
     private lateinit var colorfulToggleTv: TextView
     private lateinit var colorfulSwitch: Switch
     private lateinit var launchTargetBtn: View
@@ -431,6 +432,13 @@ class MainActivity : Activity() {
             refreshStatus()
         })
 
+        layoutSummaryTv = TextView(this).apply { textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(196, 181, 253)) }
+        settingsSectionContent.addView(makeInnerCard("CUSTOMIZE REMOTE LAYOUT", layoutSummaryTv, "Rearrange sections & buttons or hide unused controls") {
+            RemoteLayoutConfig.showCustomizeDialog(this, prefs) {
+                refreshStatus()
+            }
+        })
+
         // Colorful Theme Switch
         colorfulToggleTv = TextView(this).apply { textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD }
         colorfulSwitch = Switch(this).apply {
@@ -606,6 +614,31 @@ class MainActivity : Activity() {
                 RemotePrefs.ENGINE_UNIVERSAL_HID -> "Map apps for Wi-Fi / Phone • Long-press to edit"
                 else -> "Tap to open shortcut • Long-press to remap"
             }
+        }
+
+        if (shortcuts.isEmpty()) {
+            val accent = modeAccentColor()
+            val emptyBtn = TextView(this).apply {
+                text = "+ Add Quick App (No hardcoded defaults)"
+                textSize = 11.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(accent)
+                gravity = Gravity.CENTER
+                background = makeSelectableBg(
+                    Color.argb(65, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                    Color.argb(28, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                    Color.argb(140, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                    11f
+                )
+                setOnClickListener {
+                    QuickShortcuts.showEditorDialog(this@MainActivity, prefs, null) {
+                        refreshMainShortcuts()
+                    }
+                }
+            }
+            attachPressBounce(emptyBtn, downScale = 0.96f)
+            mainShortcutsRow.addView(emptyBtn, LinearLayout.LayoutParams(0, -1, 1f))
+            return
         }
 
         shortcuts.forEachIndexed { idx, s ->
@@ -1084,6 +1117,7 @@ class MainActivity : Activity() {
         autoQwertyTv.text = if (prefs.autoQwertyOnTextFocus) "● ON (Auto-Switch on Search / EditText)" else "○ OFF (Manual Toggle Only)"
         autoQwertyTv.setTextColor(if (prefs.autoQwertyOnTextFocus) Color.rgb(74, 240, 162) else Color.rgb(180, 195, 220))
         overlayScaleTv.text = "${(prefs.overlayScale * 100).toInt()}% Scale (Tap to Reset 100%)"
+        layoutSummaryTv.text = "${prefs.layoutConfig.summaryText()} • Tap to edit"
 
         settingsSummaryTv.text = "$padShort • ${(prefs.overlayScale * 100).toInt()}% scale • ${prefs.overlayOpacity}% opacity • Overlay ${if (enabled) "ON" else "OFF"}"
         applyCollapsibleState(settingsSectionContent, settingsChevronTv, settingsExpanded)

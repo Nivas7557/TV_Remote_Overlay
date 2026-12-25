@@ -48,11 +48,11 @@ class HandheldRemoteActivity : Activity() {
     private lateinit var disconnectBtn: TextView
     private lateinit var modeToggleChip: TextView
 
-    private lateinit var dpadSlot: FrameLayout
-    private lateinit var dpadView: CircularDpadView
-    private lateinit var swipePadView: SwipeTrackpadView
-    private lateinit var rockerRow: LinearLayout
-    private lateinit var shortcutsRow: LinearLayout
+    private var dpadSlot: FrameLayout? = null
+    private var dpadView: CircularDpadView? = null
+    private var swipePadView: SwipeTrackpadView? = null
+    private var rockerRow: LinearLayout? = null
+    private var shortcutsRow: LinearLayout? = null
     private lateinit var keyboardToggleBtn: TextView
     private lateinit var keyboardDrawer: LinearLayout
 
@@ -195,10 +195,35 @@ class HandheldRemoteActivity : Activity() {
         }
         attachPressBounce(modeToggleChip)
 
+        val layoutChip = TextView(this).apply {
+            text = "Layout"
+            applyFixedDp(this, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = makeSelectableBg(
+                topCol = if (isColorful) Color.rgb(46, 40, 96) else Color.rgb(34, 42, 66),
+                botCol = if (isColorful) Color.rgb(24, 22, 58) else Color.rgb(18, 24, 40),
+                strokeCol = Color.argb(145, 196, 181, 253),
+                cornerDp = 10f
+            )
+            setOnClickListener {
+                RemoteLayoutConfig.showCustomizeDialog(this@HandheldRemoteActivity, prefs) {
+                    kbAnimator?.cancel()
+                    showQwerty = false
+                    buildUi()
+                    updateStatusBanner()
+                }
+            }
+        }
+        attachPressBounce(layoutChip)
+
         header.addView(backLink)
         header.addView(titleTv)
         header.addView(modeBadgeTv, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
         header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        header.addView(layoutChip, LinearLayout.LayoutParams(-2, dp(32)).apply { rightMargin = dp(6) })
         header.addView(modeToggleChip, LinearLayout.LayoutParams(-2, dp(32)))
         root.addView(header, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
 
@@ -294,173 +319,249 @@ class HandheldRemoteActivity : Activity() {
             setPadding(dp(14), dp(14), dp(14), dp(12))
         }
 
-        // 3A. Top Action Strip: POWER (crisp Canvas icon!) • SET • INPUT
-        val topBtnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        // Reset optional section refs before rebuilding according to prefs.layoutConfig
+        dpadSlot = null
+        dpadView = null
+        swipePadView = null
+        rockerRow = null
+        shortcutsRow = null
+
+        val layoutCfg = prefs.layoutConfig
+        val hasVisibleDpad = layoutCfg.isSectionVisible(RemoteLayoutConfig.SEC_DPAD)
+
+        fun addTopActionsSection() {
+            val visibleTop = layoutCfg.visibleTopButtons()
+            if (visibleTop.isEmpty()) return
+            val topBtnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val topH = dp(if (isLandscape) 30 else 38)
+            visibleTop.forEachIndexed { idx, id ->
+                val (view, weight) = when (id) {
+                    RemoteLayoutConfig.BTN_POWER -> makeIconLabelButton(
+                        icon = PowerIconDrawable(Color.WHITE, dpF(1.8f)),
+                        label = "POWER",
+                        topCol = if (isColorful) Color.rgb(225, 29, 72) else Color.rgb(175, 38, 56),
+                        botCol = if (isColorful) Color.rgb(136, 19, 55) else Color.rgb(108, 22, 34),
+                        strokeCol = Color.argb(185, 255, 160, 180)
+                    ) { sendKey(it, KeyEvent.KEYCODE_POWER) } to 1.12f
+                    RemoteLayoutConfig.BTN_SETTINGS -> makeIconLabelButton(
+                        icon = GearIconDrawable(Color.WHITE, dpF(1.6f)),
+                        label = "SET",
+                        topCol = if (isColorful) Color.rgb(66, 70, 138) else Color.rgb(42, 52, 76),
+                        botCol = if (isColorful) Color.rgb(34, 38, 82) else Color.rgb(24, 30, 46),
+                        strokeCol = Color.argb(145, 180, 198, 255)
+                    ) { sendKey(it, KeyEvent.KEYCODE_SETTINGS) } to 0.90f
+                    else -> makePillButton(
+                        label = "INPUT",
+                        sizeDp = 11.5f,
+                        topCol = if (isColorful) Color.rgb(15, 138, 118) else Color.rgb(40, 58, 86),
+                        botCol = if (isColorful) Color.rgb(12, 78, 76) else Color.rgb(22, 34, 54),
+                        strokeCol = if (isColorful) Color.argb(180, 94, 234, 212) else Color.argb(130, 148, 163, 184)
+                    ) { sendKey(it, KeyEvent.KEYCODE_TV_INPUT) } to 0.98f
+                }
+                topBtnRow.addView(view, LinearLayout.LayoutParams(0, topH, weight).apply {
+                    if (idx < visibleTop.lastIndex) rightMargin = dp(8)
+                })
+            }
+            bodyShell.addView(topBtnRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (isLandscape) 5 else 7) })
         }
 
-        val powerBtn = makeIconLabelButton(
-            icon = PowerIconDrawable(Color.WHITE, dpF(1.8f)),
-            label = "POWER",
-            topCol = if (isColorful) Color.rgb(225, 29, 72) else Color.rgb(175, 38, 56),
-            botCol = if (isColorful) Color.rgb(136, 19, 55) else Color.rgb(108, 22, 34),
-            strokeCol = Color.argb(185, 255, 160, 180)
-        ) { sendKey(it, KeyEvent.KEYCODE_POWER) }
-
-        val setBtn = makeIconLabelButton(
-            icon = GearIconDrawable(Color.WHITE, dpF(1.6f)),
-            label = "SET",
-            topCol = if (isColorful) Color.rgb(66, 70, 138) else Color.rgb(42, 52, 76),
-            botCol = if (isColorful) Color.rgb(34, 38, 82) else Color.rgb(24, 30, 46),
-            strokeCol = Color.argb(145, 180, 198, 255)
-        ) { sendKey(it, KeyEvent.KEYCODE_SETTINGS) }
-
-        val inputBtn = makePillButton(
-            label = "INPUT",
-            sizeDp = 11.5f,
-            topCol = if (isColorful) Color.rgb(15, 138, 118) else Color.rgb(40, 58, 86),
-            botCol = if (isColorful) Color.rgb(12, 78, 76) else Color.rgb(22, 34, 54),
-            strokeCol = if (isColorful) Color.argb(180, 94, 234, 212) else Color.argb(130, 148, 163, 184)
-        ) { sendKey(it, KeyEvent.KEYCODE_TV_INPUT) }
-
-        val topH = dp(if (isLandscape) 30 else 38)
-        topBtnRow.addView(powerBtn, LinearLayout.LayoutParams(0, topH, 1.12f).apply { rightMargin = dp(8) })
-        topBtnRow.addView(setBtn, LinearLayout.LayoutParams(0, topH, 0.90f).apply { rightMargin = dp(8) })
-        topBtnRow.addView(inputBtn, LinearLayout.LayoutParams(0, topH, 0.98f))
-        bodyShell.addView(topBtnRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (isLandscape) 5 else 7) })
-
-        // 3A2. Dedicated Quick-Launch Streaming Shortcuts Row (Tap to launch • Long-press or + to map/add!)
-        shortcutsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        fun addShortcutsSection() {
+            val sectionWrap = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            val labelTv = TextView(this).apply {
+                text = "QUICK APPS"
+                applyFixedDp(this, if (isLandscape) 7.5f else 8.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                letterSpacing = 0.08f
+                setTextColor(Color.argb(165, 190, 212, 245))
+                setPadding(dp(2), 0, 0, dp(3))
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            shortcutsRow = row
+            val shortcutsScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                isFillViewport = true
+                overScrollMode = View.OVER_SCROLL_NEVER
+                addView(row, FrameLayout.LayoutParams(-1, -1))
+            }
+            refreshShortcutsRow()
+            sectionWrap.addView(labelTv, LinearLayout.LayoutParams(-1, -2))
+            sectionWrap.addView(shortcutsScroll, LinearLayout.LayoutParams(-1, dp(if (isLandscape) 26 else 32)))
+            bodyShell.addView(sectionWrap, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (isLandscape) 5 else 8) })
         }
-        val shortcutsScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            isFillViewport = true
-            overScrollMode = View.OVER_SCROLL_NEVER
-            addView(shortcutsRow, FrameLayout.LayoutParams(-1, -1))
-        }
-        refreshShortcutsRow()
-        bodyShell.addView(shortcutsScroll, LinearLayout.LayoutParams(-1, dp(if (isLandscape) 26 else 32)).apply { bottomMargin = dp(if (isLandscape) 5 else 7) })
 
-        // 3B. Adaptive Circular D-Pad Ring <-> Swipe Trackpad (fills available vertical space cleanly!)
-        dpadSlot = object : FrameLayout(this) {
-            override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-                super.onSizeChanged(w, h, oldw, oldh)
-                val size = min(w, h).coerceIn(dp(116), dp(248))
-                if (size > 0) {
-                    post {
-                        (dpadView.layoutParams as? LayoutParams)?.let { lp ->
-                            if (lp.width != size || lp.height != size) {
-                                lp.width = size
-                                lp.height = size
-                                dpadView.layoutParams = lp
+        fun addDpadSection() {
+            val slot = object : FrameLayout(this) {
+                override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                    super.onSizeChanged(w, h, oldw, oldh)
+                    val size = min(w, h).coerceIn(dp(116), dp(248))
+                    if (size > 0) {
+                        post {
+                            (dpadView?.layoutParams as? LayoutParams)?.let { lp ->
+                                if (lp.width != size || lp.height != size) {
+                                    lp.width = size
+                                    lp.height = size
+                                    dpadView?.layoutParams = lp
+                                }
                             }
-                        }
-                        (swipePadView.layoutParams as? LayoutParams)?.let { lp ->
-                            if (lp.width != size || lp.height != size) {
-                                lp.width = size
-                                lp.height = size
-                                swipePadView.layoutParams = lp
+                            (swipePadView?.layoutParams as? LayoutParams)?.let { lp ->
+                                if (lp.width != size || lp.height != size) {
+                                    lp.width = size
+                                    lp.height = size
+                                    swipePadView?.layoutParams = lp
+                                }
                             }
                         }
                     }
                 }
             }
+            val dpv = CircularDpadView().apply { visibility = if (isGestureMode) View.GONE else View.VISIBLE }
+            val spv = SwipeTrackpadView().apply { visibility = if (isGestureMode) View.VISIBLE else View.GONE }
+            slot.addView(dpv, FrameLayout.LayoutParams(dp(196), dp(196), Gravity.CENTER))
+            slot.addView(spv, FrameLayout.LayoutParams(dp(196), dp(196), Gravity.CENTER))
+            dpadSlot = slot
+            dpadView = dpv
+            swipePadView = spv
+            bodyShell.addView(slot, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(8) })
         }
-        dpadView = CircularDpadView().apply {
-            visibility = if (isGestureMode) View.GONE else View.VISIBLE
-        }
-        swipePadView = SwipeTrackpadView().apply {
-            visibility = if (isGestureMode) View.VISIBLE else View.GONE
-        }
-        dpadSlot.addView(dpadView, FrameLayout.LayoutParams(dp(196), dp(196), Gravity.CENTER))
-        dpadSlot.addView(swipePadView, FrameLayout.LayoutParams(dp(196), dp(196), Gravity.CENTER))
-        bodyShell.addView(dpadSlot, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(8) })
 
-        // 3C. Navigation Trio: Back • Home • Menu
-        val navRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+        fun addNavSection() {
+            val visibleNav = layoutCfg.visibleNavButtons()
+            if (visibleNav.isEmpty()) return
+            val navRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            val navH = dp(if (isLandscape) 30 else 38)
+            visibleNav.forEachIndexed { idx, id ->
+                val btn = when (id) {
+                    RemoteLayoutConfig.BTN_BACK -> makeNavButton("‹ Back", if (isColorful) Color.rgb(56, 189, 248) else Color.WHITE) {
+                        sendKey(it, KeyEvent.KEYCODE_BACK)
+                        if (showQwerty) setQwertyVisible(false, animate = true)
+                    }
+                    RemoteLayoutConfig.BTN_HOME -> makeNavButton("⌂ Home", if (isColorful) Color.rgb(251, 191, 36) else Color.WHITE) {
+                        sendKey(it, KeyEvent.KEYCODE_HOME)
+                    }
+                    else -> makeNavButton("☰ Menu", if (isColorful) Color.rgb(244, 114, 182) else Color.WHITE) {
+                        sendKey(it, KeyEvent.KEYCODE_MENU)
+                    }
+                }
+                navRow.addView(btn, LinearLayout.LayoutParams(0, navH, 1f).apply {
+                    if (idx < visibleNav.lastIndex) rightMargin = dp(8)
+                })
+            }
+            bodyShell.addView(navRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (isLandscape) 5 else 8) })
         }
-        val backBtn = makeNavButton("‹ Back", if (isColorful) Color.rgb(56, 189, 248) else Color.WHITE) {
-            sendKey(it, KeyEvent.KEYCODE_BACK)
-            if (showQwerty) setQwertyVisible(false, animate = true)
+
+        fun addMediaSection() {
+            val visibleMedia = layoutCfg.visibleMediaButtons()
+            if (visibleMedia.isEmpty()) return
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            fun makeMute() = makePillButton(
+                label = "🔇 Mute",
+                sizeDp = 11.5f,
+                topCol = if (isColorful) Color.rgb(44, 52, 92) else Color.rgb(38, 46, 68),
+                botCol = if (isColorful) Color.rgb(22, 28, 54) else Color.rgb(20, 26, 42),
+                strokeCol = Color.argb(135, 148, 197, 253)
+            ) { sendKey(it, KeyEvent.KEYCODE_VOLUME_MUTE) }
+
+            fun makePlay() = makePillButton(
+                label = "⏯ Play",
+                sizeDp = 11.5f,
+                topCol = if (isColorful) Color.rgb(52, 62, 114) else Color.rgb(44, 54, 80),
+                botCol = if (isColorful) Color.rgb(24, 32, 64) else Color.rgb(22, 28, 48),
+                strokeCol = if (isColorful) Color.argb(175, 129, 140, 248) else Color.argb(135, 148, 163, 184)
+            ) { sendKey(it, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) }
+
+            val rockerW = dp(if (isLandscape) 64 else 74)
+            var i = 0
+            while (i < visibleMedia.size) {
+                val id = visibleMedia[i]
+                val nextId = visibleMedia.getOrNull(i + 1)
+                val isCenterPair = (id == RemoteLayoutConfig.BTN_MUTE && nextId == RemoteLayoutConfig.BTN_PLAY) ||
+                    (id == RemoteLayoutConfig.BTN_PLAY && nextId == RemoteLayoutConfig.BTN_MUTE)
+                if (isCenterPair) {
+                    val col = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        gravity = Gravity.CENTER
+                        addView(if (id == RemoteLayoutConfig.BTN_MUTE) makeMute() else makePlay(), LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(8) })
+                        addView(if (nextId == RemoteLayoutConfig.BTN_MUTE) makeMute() else makePlay(), LinearLayout.LayoutParams(-1, 0, 1f))
+                    }
+                    row.addView(col, LinearLayout.LayoutParams(0, -1, 1f).apply {
+                        if (i + 2 < visibleMedia.size) rightMargin = dp(10)
+                    })
+                    i += 2
+                } else {
+                    val isLast = i == visibleMedia.lastIndex
+                    when (id) {
+                        RemoteLayoutConfig.BTN_VOL -> {
+                            val vol = makeVerticalRocker(
+                                "+", "VOL", "−",
+                                if (isColorful) Color.rgb(29, 78, 216) else Color.rgb(42, 52, 76),
+                                if (isColorful) Color.rgb(14, 34, 72) else Color.rgb(20, 26, 40),
+                                if (isColorful) Color.argb(190, 56, 189, 248) else Color.argb(125, 148, 163, 184),
+                                if (isColorful) Color.rgb(125, 211, 252) else Color.rgb(180, 198, 224),
+                                KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_MUTE, KeyEvent.KEYCODE_VOLUME_DOWN
+                            )
+                            val useWeight = visibleMedia.none { it == RemoteLayoutConfig.BTN_MUTE || it == RemoteLayoutConfig.BTN_PLAY }
+                            row.addView(vol, LinearLayout.LayoutParams(if (useWeight) 0 else rockerW, -1, if (useWeight) 1f else 0f).apply {
+                                if (!isLast) rightMargin = dp(10)
+                            })
+                        }
+                        RemoteLayoutConfig.BTN_CH -> {
+                            val ch = makeVerticalRocker(
+                                "P+", "CH", "P−",
+                                if (isColorful) Color.rgb(126, 34, 206) else Color.rgb(42, 52, 76),
+                                if (isColorful) Color.rgb(38, 18, 66) else Color.rgb(20, 26, 40),
+                                if (isColorful) Color.argb(190, 216, 110, 245) else Color.argb(125, 148, 163, 184),
+                                if (isColorful) Color.rgb(240, 171, 252) else Color.rgb(180, 198, 224),
+                                KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_SETTINGS, KeyEvent.KEYCODE_CHANNEL_DOWN
+                            )
+                            val useWeight = visibleMedia.none { it == RemoteLayoutConfig.BTN_MUTE || it == RemoteLayoutConfig.BTN_PLAY }
+                            row.addView(ch, LinearLayout.LayoutParams(if (useWeight) 0 else rockerW, -1, if (useWeight) 1f else 0f).apply {
+                                if (!isLast) rightMargin = dp(10)
+                            })
+                        }
+                        RemoteLayoutConfig.BTN_MUTE -> row.addView(makeMute(), LinearLayout.LayoutParams(0, -1, 1f).apply {
+                            if (!isLast) rightMargin = dp(10)
+                        })
+                        RemoteLayoutConfig.BTN_PLAY -> row.addView(makePlay(), LinearLayout.LayoutParams(0, -1, 1f).apply {
+                            if (!isLast) rightMargin = dp(10)
+                        })
+                    }
+                    i += 1
+                }
+            }
+            rockerRow = row
+            val rockerH = dp(if (isLandscape) 60 else 104)
+            bodyShell.addView(row, LinearLayout.LayoutParams(-1, rockerH).apply { bottomMargin = dp(if (isLandscape) 6 else 10) })
         }
-        val homeBtn = makeNavButton("⌂ Home", if (isColorful) Color.rgb(251, 191, 36) else Color.WHITE) {
-            sendKey(it, KeyEvent.KEYCODE_HOME)
+
+        layoutCfg.sectionOrder.forEach { sec ->
+            if (!layoutCfg.isSectionVisible(sec)) return@forEach
+            when (sec) {
+                RemoteLayoutConfig.SEC_TOP_ACTIONS -> addTopActionsSection()
+                RemoteLayoutConfig.SEC_SHORTCUTS -> addShortcutsSection()
+                RemoteLayoutConfig.SEC_DPAD -> addDpadSection()
+                RemoteLayoutConfig.SEC_NAV_ROW -> addNavSection()
+                RemoteLayoutConfig.SEC_MEDIA_ROW -> addMediaSection()
+            }
         }
-        val menuBtn = makeNavButton("☰ Menu", if (isColorful) Color.rgb(244, 114, 182) else Color.WHITE) {
-            sendKey(it, KeyEvent.KEYCODE_MENU)
+        if (!hasVisibleDpad) {
+            bodyShell.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f))
         }
-        val navH = dp(if (isLandscape) 30 else 38)
-        navRow.addView(backBtn, LinearLayout.LayoutParams(0, navH, 1f).apply { rightMargin = dp(8) })
-        navRow.addView(homeBtn, LinearLayout.LayoutParams(0, navH, 1f).apply { rightMargin = dp(8) })
-        navRow.addView(menuBtn, LinearLayout.LayoutParams(0, navH, 1f))
-        bodyShell.addView(navRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (isLandscape) 5 else 8) })
 
-        // 3D. Dual Vertical Rockers: [ VOL ]  [ Mute / Play ]  [ CH ]
-        rockerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val volRocker = makeVerticalRocker(
-            topLabel = "+",
-            midLabel = "VOL",
-            botLabel = "−",
-            topCol = if (isColorful) Color.rgb(29, 78, 216) else Color.rgb(42, 52, 76),
-            botCol = if (isColorful) Color.rgb(14, 34, 72) else Color.rgb(20, 26, 40),
-            strokeCol = if (isColorful) Color.argb(190, 56, 189, 248) else Color.argb(125, 148, 163, 184),
-            midCol = if (isColorful) Color.rgb(125, 211, 252) else Color.rgb(180, 198, 224),
-            topKeyCode = KeyEvent.KEYCODE_VOLUME_UP,
-            midKeyCode = KeyEvent.KEYCODE_VOLUME_MUTE,
-            botKeyCode = KeyEvent.KEYCODE_VOLUME_DOWN
-        )
-
-        val centerCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-        }
-        val muteBtn = makePillButton(
-            label = "🔇 Mute",
-            sizeDp = 11.5f,
-            topCol = if (isColorful) Color.rgb(44, 52, 92) else Color.rgb(38, 46, 68),
-            botCol = if (isColorful) Color.rgb(22, 28, 54) else Color.rgb(20, 26, 42),
-            strokeCol = Color.argb(135, 148, 197, 253)
-        ) { sendKey(it, KeyEvent.KEYCODE_VOLUME_MUTE) }
-
-        val playBtn = makePillButton(
-            label = "⏯ Play",
-            sizeDp = 11.5f,
-            topCol = if (isColorful) Color.rgb(52, 62, 114) else Color.rgb(44, 54, 80),
-            botCol = if (isColorful) Color.rgb(24, 32, 64) else Color.rgb(22, 28, 48),
-            strokeCol = if (isColorful) Color.argb(175, 129, 140, 248) else Color.argb(135, 148, 163, 184)
-        ) { sendKey(it, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) }
-
-        centerCol.addView(muteBtn, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(8) })
-        centerCol.addView(playBtn, LinearLayout.LayoutParams(-1, 0, 1f))
-
-        val chRocker = makeVerticalRocker(
-            topLabel = "P+",
-            midLabel = "CH",
-            botLabel = "P−",
-            topCol = if (isColorful) Color.rgb(126, 34, 206) else Color.rgb(42, 52, 76),
-            botCol = if (isColorful) Color.rgb(38, 18, 66) else Color.rgb(20, 26, 40),
-            strokeCol = if (isColorful) Color.argb(190, 216, 110, 245) else Color.argb(125, 148, 163, 184),
-            midCol = if (isColorful) Color.rgb(240, 171, 252) else Color.rgb(180, 198, 224),
-            topKeyCode = KeyEvent.KEYCODE_CHANNEL_UP,
-            midKeyCode = KeyEvent.KEYCODE_SETTINGS,
-            botKeyCode = KeyEvent.KEYCODE_CHANNEL_DOWN
-        )
-
-        val rockerH = dp(if (isLandscape) 60 else 104)
-        rockerRow.addView(volRocker, LinearLayout.LayoutParams(dp(if (isLandscape) 64 else 74), -1).apply { rightMargin = dp(10) })
-        rockerRow.addView(centerCol, LinearLayout.LayoutParams(0, -1, 1f).apply { rightMargin = dp(10) })
-        rockerRow.addView(chRocker, LinearLayout.LayoutParams(dp(if (isLandscape) 64 else 74), -1))
-        bodyShell.addView(rockerRow, LinearLayout.LayoutParams(-1, rockerH).apply { bottomMargin = dp(if (isLandscape) 6 else 10) })
-
-        // 3E. OPEN KEYBOARD BUTTON (Directly below ⏯ Play row — matching Overlay!)
+        // 3E. OPEN KEYBOARD BUTTON (Directly below media row!)
         keyboardToggleBtn = TextView(this).apply {
             applyFixedDp(this, if (isLandscape) 11f else 12f)
             typeface = Typeface.DEFAULT_BOLD
@@ -586,7 +687,8 @@ class HandheldRemoteActivity : Activity() {
 
         val startH = keyboardDrawer.layoutParams.height.coerceAtLeast(0)
         val endH = if (visible) kbTargetH else 0
-        val startRockerH = rockerRow.layoutParams.height
+        val rRow = rockerRow
+        val startRockerH = rRow?.layoutParams?.height ?: 0
         val endRockerH = if (visible) dp(74) else dp(104)
 
         if (!animate) {
@@ -595,8 +697,10 @@ class HandheldRemoteActivity : Activity() {
             keyboardDrawer.layoutParams = (keyboardDrawer.layoutParams as LinearLayout.LayoutParams).apply {
                 height = endH
             }
-            rockerRow.layoutParams = (rockerRow.layoutParams as LinearLayout.LayoutParams).apply {
-                height = endRockerH
+            if (rRow != null) {
+                rRow.layoutParams = (rRow.layoutParams as LinearLayout.LayoutParams).apply {
+                    height = endRockerH
+                }
             }
             return
         }
@@ -615,9 +719,11 @@ class HandheldRemoteActivity : Activity() {
                 dlp.height = newH
                 keyboardDrawer.layoutParams = dlp
 
-                val rlp = rockerRow.layoutParams as LinearLayout.LayoutParams
-                rlp.height = newRH
-                rockerRow.layoutParams = rlp
+                if (rRow != null) {
+                    val rlp = rRow.layoutParams as LinearLayout.LayoutParams
+                    rlp.height = newRH
+                    rRow.layoutParams = rlp
+                }
 
                 val alpha = if (visible) f.coerceIn(0f, 1f) else (1f - f).coerceIn(0f, 1f)
                 keyboardDrawer.alpha = alpha
@@ -636,11 +742,36 @@ class HandheldRemoteActivity : Activity() {
     }
 
     private fun refreshShortcutsRow() {
-        if (!::shortcutsRow.isInitialized) return
-        shortcutsRow.removeAllViews()
+        val row = shortcutsRow ?: return
+        row.removeAllViews()
         val shortcuts = prefs.quickShortcuts
         val accent = modeAccentColor()
         val useWeight = shortcuts.size <= 4
+
+        if (shortcuts.isEmpty()) {
+            val emptyAdd = TextView(this).apply {
+                text = "+ Add Quick App"
+                applyFixedDp(this, if (isLandscape) 9.5f else 10.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(accent)
+                gravity = Gravity.CENTER
+                background = makeSelectableBg(
+                    topCol = Color.argb(70, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                    botCol = Color.argb(30, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                    strokeCol = Color.argb(145, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                    cornerDp = 10f
+                )
+                setOnClickListener {
+                    if (prefs.hapticFeedback) it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    QuickShortcuts.showEditorDialog(this@HandheldRemoteActivity, prefs, null) {
+                        refreshShortcutsRow()
+                    }
+                }
+            }
+            attachPressBounce(emptyAdd, downScale = 0.96f)
+            row.addView(emptyAdd, LinearLayout.LayoutParams(0, -1, 1f))
+            return
+        }
 
         shortcuts.forEachIndexed { idx, s ->
             val pill = TextView(this).apply {
@@ -671,7 +802,7 @@ class HandheldRemoteActivity : Activity() {
             } else {
                 LinearLayout.LayoutParams(dp(74), -1).apply { rightMargin = dp(6) }
             }
-            shortcutsRow.addView(pill, lp)
+            row.addView(pill, lp)
         }
 
         val addEditBtn = TextView(this).apply {
@@ -694,15 +825,15 @@ class HandheldRemoteActivity : Activity() {
             }
         }
         attachPressBounce(addEditBtn, downScale = 0.93f)
-        shortcutsRow.addView(addEditBtn, LinearLayout.LayoutParams(dp(if (isLandscape) 28 else 34), -1))
+        row.addView(addEditBtn, LinearLayout.LayoutParams(dp(if (isLandscape) 28 else 34), -1))
     }
 
     private fun togglePadMode() {
         isGestureMode = !isGestureMode
         prefs.overlayMode = if (isGestureMode) RemotePrefs.MODE_GESTURE else RemotePrefs.MODE_DPAD
         modeToggleChip.text = if (isGestureMode) "Swipe" else "Pad"
-        val showV = if (isGestureMode) swipePadView else dpadView
-        val hideV = if (isGestureMode) dpadView else swipePadView
+        val showV = (if (isGestureMode) swipePadView else dpadView) ?: return
+        val hideV = (if (isGestureMode) dpadView else swipePadView) ?: return
         hideV.animate().cancel()
         showV.animate().cancel()
         hideV.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(120L).withEndAction {

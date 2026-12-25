@@ -106,6 +106,7 @@ class GlossyRemoteOverlay(
     private var builtLandscape = false
     private var builtEngineMode = ""
     private var builtShortcutsHash = 0
+    private var builtLayoutHash = 0
     private var currentMode = RemotePrefs.MODE_DPAD
     private var keyboardTargetOpen = false
 
@@ -198,6 +199,8 @@ class GlossyRemoteOverlay(
         val wantEngine = prefs.engineMode
         val wantShortcuts = prefs.quickShortcuts
         val wantShortcutsHash = wantShortcuts.hashCode()
+        val wantLayout = prefs.layoutConfig
+        val wantLayoutHash = wantLayout.hashCode()
         val wantMode = prefs.overlayMode
         val wantQwerty = prefs.overlayExpandedQwerty
         val wantScale = prefs.overlayScale.coerceIn(MIN_SCALE, MAX_SCALE)
@@ -208,7 +211,8 @@ class GlossyRemoteOverlay(
             builtColorful == wantColorful &&
             builtLandscape == wantLandscape &&
             builtEngineMode == wantEngine &&
-            builtShortcutsHash == wantShortcutsHash
+            builtShortcutsHash == wantShortcutsHash &&
+            builtLayoutHash == wantLayoutHash
         ) {
             updateOpacity(prefs.overlayOpacity)
             if (wantCollapsed) {
@@ -222,7 +226,7 @@ class GlossyRemoteOverlay(
             return
         }
 
-        // Full rebuild only on initial attach, collapse<->expand pill, theme/mode change, or rotation.
+        // Full rebuild only on initial attach, collapse<->expand pill, theme/mode/layout change, or rotation.
         hide()
 
         builtCollapsed = wantCollapsed
@@ -230,6 +234,7 @@ class GlossyRemoteOverlay(
         builtLandscape = wantLandscape
         builtEngineMode = wantEngine
         builtShortcutsHash = wantShortcutsHash
+        builtLayoutHash = wantLayoutHash
         currentMode = wantMode
         keyboardTargetOpen = wantQwerty
         keyboardProgress = if (wantQwerty) 1f else 0f
@@ -774,83 +779,126 @@ class GlossyRemoteOverlay(
             setBackgroundColor(Color.argb(44, Color.red(accent), Color.green(accent), Color.blue(accent)))
         }, LinearLayout.LayoutParams(-1, 1).apply { bottomMargin = dpI(6) })
 
-        // 2. POWER (crisp vector icon!) • INPUT • SETTINGS (crisp vector icon!)
-        val topBtnRow = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        // Dynamic customizable sections (rearrange or hide unused buttons/sections!)
+        val layoutCfg = prefs.layoutConfig
+        dpadView = null
+        swipePadView = null
+
+        fun addOverlayTopActions() {
+            val visibleTop = layoutCfg.visibleTopButtons()
+            if (visibleTop.isEmpty()) return
+            val topBtnRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            visibleTop.forEachIndexed { idx, id ->
+                val (v, lp) = when (id) {
+                    RemoteLayoutConfig.BTN_POWER -> makeVectorCircleBtn(
+                        icon = PowerIconDrawable(Color.WHITE, dp(1.5f)),
+                        topCol = if (isColorful) Color.rgb(225, 29, 72) else Color.rgb(175, 38, 56),
+                        botCol = if (isColorful) Color.rgb(136, 19, 55) else Color.rgb(108, 22, 34),
+                        strokeCol = Color.argb(180, 255, 160, 180)
+                    ) { dispatchActionWithFeedback(it, RemoteAction.POWER) } to LinearLayout.LayoutParams(dpI(30), dpI(28))
+                    RemoteLayoutConfig.BTN_SETTINGS -> makeVectorCircleBtn(
+                        icon = GearIconDrawable(Color.WHITE, dp(1.4f)),
+                        topCol = if (isColorful) Color.rgb(44, 54, 96) else Color.rgb(40, 48, 70),
+                        botCol = if (isColorful) Color.rgb(22, 28, 56) else Color.rgb(22, 28, 42),
+                        strokeCol = Color.argb(135, 148, 197, 253)
+                    ) { dispatchActionWithFeedback(it, RemoteAction.SETTINGS) } to LinearLayout.LayoutParams(dpI(30), dpI(28))
+                    else -> makeIconPill(
+                        label = "INPUT",
+                        textSp = 8.5f,
+                        topCol = if (isColorful) Color.rgb(15, 118, 110) else Color.rgb(44, 58, 86),
+                        botCol = if (isColorful) Color.rgb(17, 66, 76) else Color.rgb(26, 34, 52),
+                        strokeCol = if (isColorful) Color.argb(175, 94, 234, 212) else Color.argb(120, 148, 163, 184),
+                        cornerDp = 14f
+                    ) { dispatchActionWithFeedback(it, RemoteAction.INPUT) } to LinearLayout.LayoutParams(dpI(64), dpI(26))
+                }
+                if (visibleTop.size == 1) {
+                    topBtnRow.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
+                    topBtnRow.addView(v, lp)
+                    topBtnRow.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
+                } else {
+                    topBtnRow.addView(v, lp)
+                    if (idx < visibleTop.lastIndex) topBtnRow.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
+                }
+            }
+            remoteCol.addView(topBtnRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpI(6) })
         }
 
-        val powerBtn = makeVectorCircleBtn(
-            icon = PowerIconDrawable(Color.WHITE, dp(1.5f)),
-            topCol = if (isColorful) Color.rgb(225, 29, 72) else Color.rgb(175, 38, 56),
-            botCol = if (isColorful) Color.rgb(136, 19, 55) else Color.rgb(108, 22, 34),
-            strokeCol = Color.argb(180, 255, 160, 180)
-        ) { dispatchActionWithFeedback(it, RemoteAction.POWER) }
-
-        val inputBtn = makeIconPill(
-            label = "INPUT",
-            textSp = 8.5f,
-            topCol = if (isColorful) Color.rgb(15, 118, 110) else Color.rgb(44, 58, 86),
-            botCol = if (isColorful) Color.rgb(17, 66, 76) else Color.rgb(26, 34, 52),
-            strokeCol = if (isColorful) Color.argb(175, 94, 234, 212) else Color.argb(120, 148, 163, 184),
-            cornerDp = 14f
-        ) { dispatchActionWithFeedback(it, RemoteAction.INPUT) }
-
-        val settingsBtn = makeVectorCircleBtn(
-            icon = GearIconDrawable(Color.WHITE, dp(1.4f)),
-            topCol = if (isColorful) Color.rgb(44, 54, 96) else Color.rgb(40, 48, 70),
-            botCol = if (isColorful) Color.rgb(22, 28, 56) else Color.rgb(22, 28, 42),
-            strokeCol = Color.argb(135, 148, 197, 253)
-        ) { dispatchActionWithFeedback(it, RemoteAction.SETTINGS) }
-
-        topBtnRow.addView(powerBtn, LinearLayout.LayoutParams(dpI(30), dpI(28)))
-        topBtnRow.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
-        topBtnRow.addView(inputBtn, LinearLayout.LayoutParams(dpI(64), dpI(26)))
-        topBtnRow.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
-        topBtnRow.addView(settingsBtn, LinearLayout.LayoutParams(dpI(30), dpI(28)))
-        remoteCol.addView(topBtnRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpI(6) })
-
-        // 2B. QUICK-LAUNCH STREAMING SHORTCUTS ROW (Tap to launch, long-press or + to map/add!)
-        remoteCol.addView(buildShortcutsStrip(), LinearLayout.LayoutParams(-1, dpI(24)).apply { bottomMargin = dpI(6) })
-
-        // 3. CIRCULAR D-PAD RING <-> SWIPE TRACKPAD
-        val padSize = dpI(116)
-        val padSlot = FrameLayout(ctx)
-        val dpad = CircularDpadView(ctx).apply {
-            visibility = if (currentMode == RemotePrefs.MODE_GESTURE) View.GONE else View.VISIBLE
+        fun addOverlayShortcuts() {
+            val wrap = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+            wrap.addView(TextView(ctx).apply {
+                text = "QUICK APPS"
+                applyFixedDp(this, 6.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                letterSpacing = 0.08f
+                setTextColor(Color.argb(150, 190, 212, 245))
+                setPadding(dpI(2), 0, 0, dpI(2))
+            }, LinearLayout.LayoutParams(-1, -2))
+            wrap.addView(buildShortcutsStrip(), LinearLayout.LayoutParams(-1, dpI(24)))
+            remoteCol.addView(wrap, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpI(6) })
         }
-        val swipePad = SwipeTrackpadView(ctx).apply {
-            visibility = if (currentMode == RemotePrefs.MODE_GESTURE) View.VISIBLE else View.GONE
-        }
-        padSlot.addView(dpad, FrameLayout.LayoutParams(padSize, padSize, Gravity.CENTER))
-        padSlot.addView(swipePad, FrameLayout.LayoutParams(padSize, padSize, Gravity.CENTER))
-        dpadView = dpad
-        swipePadView = swipePad
-        remoteCol.addView(padSlot, LinearLayout.LayoutParams(-1, padSize).apply { bottomMargin = dpI(6) })
 
-        // 4. NAV TRIO
-        val navRow = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+        fun addOverlayDpad() {
+            val padSize = dpI(116)
+            val padSlot = FrameLayout(ctx)
+            val dpad = CircularDpadView(ctx).apply {
+                visibility = if (currentMode == RemotePrefs.MODE_GESTURE) View.GONE else View.VISIBLE
+            }
+            val swipePad = SwipeTrackpadView(ctx).apply {
+                visibility = if (currentMode == RemotePrefs.MODE_GESTURE) View.VISIBLE else View.GONE
+            }
+            padSlot.addView(dpad, FrameLayout.LayoutParams(padSize, padSize, Gravity.CENTER))
+            padSlot.addView(swipePad, FrameLayout.LayoutParams(padSize, padSize, Gravity.CENTER))
+            dpadView = dpad
+            swipePadView = swipePad
+            remoteCol.addView(padSlot, LinearLayout.LayoutParams(-1, padSize).apply { bottomMargin = dpI(6) })
         }
-        val navGap = dpI(6)
-        val backBtn = makeNavPill("‹", if (isColorful) Color.rgb(56, 189, 248) else Color.WHITE) {
-            dispatchActionWithFeedback(it, RemoteAction.BACK)
-            if (keyboardTargetOpen) onCloseQwerty()
-        }
-        val homeBtn = makeNavPill("⌂", if (isColorful) Color.rgb(251, 191, 36) else Color.WHITE) {
-            dispatchActionWithFeedback(it, RemoteAction.HOME)
-        }
-        val menuBtn = makeNavPill("☰", if (isColorful) Color.rgb(244, 114, 182) else Color.WHITE) {
-            dispatchActionWithFeedback(it, RemoteAction.MENU)
-        }
-        navRow.addView(backBtn, LinearLayout.LayoutParams(0, dpI(28), 1f).apply { rightMargin = navGap })
-        navRow.addView(homeBtn, LinearLayout.LayoutParams(0, dpI(28), 1f).apply { rightMargin = navGap })
-        navRow.addView(menuBtn, LinearLayout.LayoutParams(0, dpI(28), 1f))
-        remoteCol.addView(navRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpI(6) })
 
-        // 5. COMPACT MEDIA & DUAL ROCKERS
-        remoteCol.addView(buildCompactMediaRow(), LinearLayout.LayoutParams(-1, dpI(60)).apply { bottomMargin = dpI(7) })
+        fun addOverlayNav() {
+            val visibleNav = layoutCfg.visibleNavButtons()
+            if (visibleNav.isEmpty()) return
+            val navRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            val navGap = dpI(6)
+            visibleNav.forEachIndexed { idx, id ->
+                val btn = when (id) {
+                    RemoteLayoutConfig.BTN_BACK -> makeNavPill("‹", if (isColorful) Color.rgb(56, 189, 248) else Color.WHITE) {
+                        dispatchActionWithFeedback(it, RemoteAction.BACK)
+                        if (keyboardTargetOpen) onCloseQwerty()
+                    }
+                    RemoteLayoutConfig.BTN_HOME -> makeNavPill("⌂", if (isColorful) Color.rgb(251, 191, 36) else Color.WHITE) {
+                        dispatchActionWithFeedback(it, RemoteAction.HOME)
+                    }
+                    else -> makeNavPill("☰", if (isColorful) Color.rgb(244, 114, 182) else Color.WHITE) {
+                        dispatchActionWithFeedback(it, RemoteAction.MENU)
+                    }
+                }
+                navRow.addView(btn, LinearLayout.LayoutParams(0, dpI(28), 1f).apply {
+                    if (idx < visibleNav.lastIndex) rightMargin = navGap
+                })
+            }
+            remoteCol.addView(navRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpI(6) })
+        }
+
+        fun addOverlayMedia() {
+            val mediaView = buildCompactMediaRow(layoutCfg) ?: return
+            remoteCol.addView(mediaView, LinearLayout.LayoutParams(-1, dpI(60)).apply { bottomMargin = dpI(7) })
+        }
+
+        layoutCfg.sectionOrder.forEach { sec ->
+            if (!layoutCfg.isSectionVisible(sec)) return@forEach
+            when (sec) {
+                RemoteLayoutConfig.SEC_TOP_ACTIONS -> addOverlayTopActions()
+                RemoteLayoutConfig.SEC_SHORTCUTS -> addOverlayShortcuts()
+                RemoteLayoutConfig.SEC_DPAD -> addOverlayDpad()
+                RemoteLayoutConfig.SEC_NAV_ROW -> addOverlayNav()
+                RemoteLayoutConfig.SEC_MEDIA_ROW -> addOverlayMedia()
+            }
+        }
 
         // 6. OPEN KEYBOARD BUTTON (Directly below ⏯ row!)
         val kbBtn = TextView(ctx).apply {
@@ -1063,6 +1111,30 @@ class GlossyRemoteOverlay(
             inner.addView(pill, lp)
         }
 
+        if (shortcuts.isEmpty()) {
+            val emptyAdd = TextView(ctx).apply {
+                text = "+ Add Quick App"
+                applyFixedDp(this, 8.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(accent)
+                gravity = Gravity.CENTER
+                background = makeSelectableRoundedBg(
+                    normalTop = Color.argb(72, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                    normalBot = Color.argb(30, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                    strokeColor = Color.argb(145, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                    cornerDp = 8f
+                )
+                setOnClickListener {
+                    pokeIdleTimer()
+                    if (prefs.hapticFeedback) it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    onManageShortcut(null)
+                }
+            }
+            attachPressBounce(emptyAdd, downScale = 0.94f)
+            inner.addView(emptyAdd, LinearLayout.LayoutParams(0, -1, 1f))
+            return inner
+        }
+
         val useWeight = shortcuts.size <= 4
         shortcuts.forEachIndexed { idx, s -> addCompactButton(s, idx, useWeight) }
 
@@ -1096,7 +1168,9 @@ class GlossyRemoteOverlay(
     }
 
     // ==================== COMPACT MEDIA & ROCKERS ====================
-    private fun buildCompactMediaRow(): View {
+    private fun buildCompactMediaRow(layoutCfg: RemoteLayoutData): View? {
+        val visibleMedia = layoutCfg.visibleMediaButtons()
+        if (visibleMedia.isEmpty()) return null
         val isColorful = prefs.isColorfulTheme
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1104,24 +1178,7 @@ class GlossyRemoteOverlay(
         }
         val gap = dpI(8)
 
-        val volCapsule = makeCompactRocker(
-            topLabel = "+",
-            midLabel = "VOL",
-            botLabel = "−",
-            topCol = if (isColorful) Color.rgb(29, 78, 216) else Color.rgb(40, 50, 74),
-            botCol = if (isColorful) Color.rgb(14, 34, 72) else Color.rgb(20, 26, 40),
-            strokeCol = if (isColorful) Color.argb(185, 56, 189, 248) else Color.argb(125, 148, 163, 184),
-            midTextCol = if (isColorful) Color.rgb(125, 211, 252) else Color.rgb(180, 198, 224),
-            topAction = RemoteAction.VOL_UP,
-            midAction = RemoteAction.MUTE,
-            botAction = RemoteAction.VOL_DOWN
-        )
-
-        val centerCol = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-        }
-        val muteBtn = makeIconPill(
+        fun makeMuteBtn() = makeIconPill(
             label = "🔇",
             textSp = 12f,
             topCol = if (isColorful) Color.rgb(46, 52, 92) else Color.rgb(40, 48, 70),
@@ -1130,7 +1187,7 @@ class GlossyRemoteOverlay(
             cornerDp = 10f
         ) { dispatchActionWithFeedback(it, RemoteAction.MUTE) }
 
-        val playBtn = makeIconPill(
+        fun makePlayBtn() = makeIconPill(
             label = "⏯",
             textSp = 12.5f,
             topCol = if (isColorful) Color.rgb(52, 62, 112) else Color.rgb(44, 54, 80),
@@ -1139,25 +1196,63 @@ class GlossyRemoteOverlay(
             cornerDp = 10f
         ) { dispatchActionWithFeedback(it, RemoteAction.PLAY_PAUSE) }
 
-        centerCol.addView(muteBtn, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dpI(6) })
-        centerCol.addView(playBtn, LinearLayout.LayoutParams(-1, 0, 1f))
-
-        val chCapsule = makeCompactRocker(
-            topLabel = "P+",
-            midLabel = "CH",
-            botLabel = "P−",
-            topCol = if (isColorful) Color.rgb(126, 34, 206) else Color.rgb(40, 50, 74),
-            botCol = if (isColorful) Color.rgb(38, 18, 66) else Color.rgb(20, 26, 40),
-            strokeCol = if (isColorful) Color.argb(185, 216, 110, 245) else Color.argb(125, 148, 163, 184),
-            midTextCol = if (isColorful) Color.rgb(240, 171, 252) else Color.rgb(180, 198, 224),
-            topAction = RemoteAction.CH_UP,
-            midAction = RemoteAction.SETTINGS,
-            botAction = RemoteAction.CH_DOWN
-        )
-
-        row.addView(volCapsule, LinearLayout.LayoutParams(dpI(52), -1).apply { rightMargin = gap })
-        row.addView(centerCol, LinearLayout.LayoutParams(0, -1, 1f).apply { rightMargin = gap })
-        row.addView(chCapsule, LinearLayout.LayoutParams(dpI(52), -1))
+        val useWeightForRockers = visibleMedia.none { it == RemoteLayoutConfig.BTN_MUTE || it == RemoteLayoutConfig.BTN_PLAY }
+        var i = 0
+        while (i < visibleMedia.size) {
+            val id = visibleMedia[i]
+            val nextId = visibleMedia.getOrNull(i + 1)
+            val isPair = (id == RemoteLayoutConfig.BTN_MUTE && nextId == RemoteLayoutConfig.BTN_PLAY) ||
+                (id == RemoteLayoutConfig.BTN_PLAY && nextId == RemoteLayoutConfig.BTN_MUTE)
+            if (isPair) {
+                val col = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    addView(if (id == RemoteLayoutConfig.BTN_MUTE) makeMuteBtn() else makePlayBtn(), LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dpI(6) })
+                    addView(if (nextId == RemoteLayoutConfig.BTN_MUTE) makeMuteBtn() else makePlayBtn(), LinearLayout.LayoutParams(-1, 0, 1f))
+                }
+                row.addView(col, LinearLayout.LayoutParams(0, -1, 1f).apply {
+                    if (i + 2 < visibleMedia.size) rightMargin = gap
+                })
+                i += 2
+            } else {
+                val isLast = i == visibleMedia.lastIndex
+                when (id) {
+                    RemoteLayoutConfig.BTN_VOL -> {
+                        val vol = makeCompactRocker(
+                            "+", "VOL", "−",
+                            if (isColorful) Color.rgb(29, 78, 216) else Color.rgb(40, 50, 74),
+                            if (isColorful) Color.rgb(14, 34, 72) else Color.rgb(20, 26, 40),
+                            if (isColorful) Color.argb(185, 56, 189, 248) else Color.argb(125, 148, 163, 184),
+                            if (isColorful) Color.rgb(125, 211, 252) else Color.rgb(180, 198, 224),
+                            RemoteAction.VOL_UP, RemoteAction.MUTE, RemoteAction.VOL_DOWN
+                        )
+                        row.addView(vol, LinearLayout.LayoutParams(if (useWeightForRockers) 0 else dpI(52), -1, if (useWeightForRockers) 1f else 0f).apply {
+                            if (!isLast) rightMargin = gap
+                        })
+                    }
+                    RemoteLayoutConfig.BTN_CH -> {
+                        val ch = makeCompactRocker(
+                            "P+", "CH", "P−",
+                            if (isColorful) Color.rgb(126, 34, 206) else Color.rgb(40, 50, 74),
+                            if (isColorful) Color.rgb(38, 18, 66) else Color.rgb(20, 26, 40),
+                            if (isColorful) Color.argb(185, 216, 110, 245) else Color.argb(125, 148, 163, 184),
+                            if (isColorful) Color.rgb(240, 171, 252) else Color.rgb(180, 198, 224),
+                            RemoteAction.CH_UP, RemoteAction.SETTINGS, RemoteAction.CH_DOWN
+                        )
+                        row.addView(ch, LinearLayout.LayoutParams(if (useWeightForRockers) 0 else dpI(52), -1, if (useWeightForRockers) 1f else 0f).apply {
+                            if (!isLast) rightMargin = gap
+                        })
+                    }
+                    RemoteLayoutConfig.BTN_MUTE -> row.addView(makeMuteBtn(), LinearLayout.LayoutParams(0, -1, 1f).apply {
+                        if (!isLast) rightMargin = gap
+                    })
+                    RemoteLayoutConfig.BTN_PLAY -> row.addView(makePlayBtn(), LinearLayout.LayoutParams(0, -1, 1f).apply {
+                        if (!isLast) rightMargin = gap
+                    })
+                }
+                i += 1
+            }
+        }
         return row
     }
 
