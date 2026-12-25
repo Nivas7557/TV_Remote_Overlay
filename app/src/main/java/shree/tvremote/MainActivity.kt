@@ -1,6 +1,7 @@
 package shree.tvremote
 
 import android.Manifest
+import android.animation.LayoutTransition
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
@@ -14,21 +15,26 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.animation.OvershootInterpolator
 import android.widget.ArrayAdapter
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
-import android.animation.LayoutTransition
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
@@ -41,24 +47,43 @@ class MainActivity : Activity() {
         private const val REQ_BT_PICK = 102
         private const val REQ_BT_DISCOVER = 103
         private const val REQ_BT_CONNECT = 104
+        const val EXTRA_OPEN_SHORTCUTS = "open_shortcuts"
+        const val EXTRA_EDIT_SHORTCUT_INDEX = "edit_shortcut_index"
     }
 
     private lateinit var prefs: RemotePrefs
-    private lateinit var connectedDeviceTv: TextView
-    private lateinit var disconnectTvBtn: TextView
-    private lateinit var readinessBannerTv: TextView
-
-    // Clean 3 Mode Tabs
+    private lateinit var rootScroll: ScrollView
+    private lateinit var tabBar: LinearLayout
     private lateinit var tabMobileTestTv: TextView
     private lateinit var tabUniversalTv: TextView
     private lateinit var tabWifiTv: TextView
 
-    // Tab panels
+    // Hero Connected Device Card
+    private lateinit var heroCard: LinearLayout
+    private lateinit var heroModeTagTv: TextView
+    private lateinit var connectedDeviceTv: TextView
+    private lateinit var readinessBannerTv: TextView
+    private lateinit var disconnectTvBtn: TextView
+    private lateinit var heroOpenRemoteBtn: TextView
+
+    // Mode panels
     private lateinit var mobileTestPanel: LinearLayout
     private lateinit var universalPanel: LinearLayout
     private lateinit var wifiPanel: LinearLayout
 
-    // Status & config text views
+    // Collapsible sections
+    private lateinit var permsSectionContent: LinearLayout
+    private lateinit var permsSummaryTv: TextView
+    private lateinit var permsChevronTv: TextView
+    private var permsExpanded = false
+    private var permsUserToggled = false
+
+    private lateinit var settingsSectionContent: LinearLayout
+    private lateinit var settingsSummaryTv: TextView
+    private lateinit var settingsChevronTv: TextView
+    private var settingsExpanded = false
+
+    // Status & config views
     private lateinit var simToggleTv: TextView
     private lateinit var overlayStatusTv: TextView
     private lateinit var accessStatusTv: TextView
@@ -75,8 +100,9 @@ class MainActivity : Activity() {
     private lateinit var overlayScaleTv: TextView
     private lateinit var colorfulToggleTv: TextView
     private lateinit var colorfulSwitch: Switch
-    private lateinit var rootScroll: ScrollView
     private lateinit var launchTargetBtn: View
+    private lateinit var mainShortcutsRow: LinearLayout
+    private lateinit var shortcutsHintTv: TextView
     private var suppressColorfulSwitch = false
 
     private val transportStatusListener: () -> Unit = { refreshConnectionStatuses() }
@@ -90,7 +116,32 @@ class MainActivity : Activity() {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
             }
         }
-        buildGlossySettingsUi()
+        buildUi()
+        handleShortcutIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null) {
+            setIntent(intent)
+            handleShortcutIntent(intent)
+        }
+    }
+
+    private fun handleShortcutIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_SHORTCUTS, false) != true) return
+        val editIdx = if (intent.hasExtra(EXTRA_EDIT_SHORTCUT_INDEX)) {
+            intent.getIntExtra(EXTRA_EDIT_SHORTCUT_INDEX, -1).takeIf { it >= 0 }
+        } else null
+        intent.removeExtra(EXTRA_OPEN_SHORTCUTS)
+        intent.removeExtra(EXTRA_EDIT_SHORTCUT_INDEX)
+        rootScroll.post {
+            if (editIdx != null) {
+                QuickShortcuts.showEditorDialog(this, prefs, editIdx) { refreshMainShortcuts() }
+            } else {
+                QuickShortcuts.showManageShortcutsDialog(this, prefs) { refreshMainShortcuts() }
+            }
+        }
     }
 
     override fun onResume() {
@@ -124,13 +175,55 @@ class MainActivity : Activity() {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
     private fun dpF(v: Float): Float = v * resources.displayMetrics.density
 
-    private fun buildGlossySettingsUi() {
+    private fun modeAccentColor(engine: String = prefs.engineMode): Int = when (engine) {
+        RemotePrefs.ENGINE_UNIVERSAL_HID -> Color.rgb(167, 139, 250) // Violet
+        RemotePrefs.ENGINE_WIFI -> Color.rgb(0, 229, 255)            // Cyan
+        else -> Color.rgb(52, 211, 153)                              // Emerald
+    }
+
+    private fun brighten(color: Int, factor: Float): Int = Color.rgb(
+        (Color.red(color) * factor).toInt().coerceIn(0, 255),
+        (Color.green(color) * factor).toInt().coerceIn(0, 255),
+        (Color.blue(color) * factor).toInt().coerceIn(0, 255)
+    )
+
+    private fun attachPressBounce(view: View, downScale: Float = 0.96f) {
+        view.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> v.animate().scaleX(downScale).scaleY(downScale).setDuration(70L).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(150L)
+                        .setInterpolator(OvershootInterpolator(1.6f)).start()
+            }
+            false
+        }
+    }
+
+    private fun makeSelectableBg(topCol: Int, botCol: Int, strokeCol: Int, cornerDp: Float): StateListDrawable {
+        val r = dpF(cornerDp)
+        val pressed = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(brighten(topCol, 1.24f), brighten(botCol, 1.24f))
+        ).apply {
+            cornerRadius = r
+            setStroke(dp(1), Color.argb(230, 255, 255, 255))
+        }
+        val normal = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(topCol, botCol)
+        ).apply {
+            cornerRadius = r
+            setStroke(dp(1), strokeCol)
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
+            addState(intArrayOf(), normal)
+        }
+    }
+
+    private fun buildUi() {
         val scroll = ScrollView(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                if (prefs.isColorfulTheme) intArrayOf(Color.rgb(20, 16, 48), Color.rgb(8, 12, 28))
-                else intArrayOf(Color.rgb(12, 18, 38), Color.rgb(6, 10, 22))
-            )
+            isVerticalScrollBarEnabled = false
             setOnApplyWindowInsetsListener { v, insets ->
                 @Suppress("DEPRECATION")
                 v.setPadding(0, insets.systemWindowInsetTop, 0, insets.systemWindowInsetBottom)
@@ -138,17 +231,19 @@ class MainActivity : Activity() {
             }
         }
         rootScroll = scroll
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(18), dp(18), dp(28))
+            setPadding(dp(16), dp(14), dp(16), dp(26))
             layoutTransition = LayoutTransition().apply {
                 enableTransitionType(LayoutTransition.CHANGING)
                 enableTransitionType(LayoutTransition.APPEARING)
                 enableTransitionType(LayoutTransition.DISAPPEARING)
-                setDuration(180L)
+                setDuration(190L)
             }
         }
 
+        // App Header
         root.addView(TextView(this).apply {
             text = "Universal TV Remote"
             textSize = 22f
@@ -156,138 +251,187 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
         })
         root.addView(TextView(this).apply {
-            text = "Mobile TV App Testing + Universal Bluetooth HID TV Remote + Wi-Fi TV"
-            textSize = 12f
-            setTextColor(Color.rgb(155, 195, 245))
-            setPadding(0, dp(3), 0, dp(12))
+            text = "Floating Test Remote • Bluetooth HID • Wi-Fi Bridge"
+            textSize = 11.5f
+            setTextColor(Color.argb(180, 175, 200, 238))
+            setPadding(0, dp(2), 0, dp(12))
         })
 
-        // Clean 3 Mode Tabs
-        val tabBar = LinearLayout(this).apply {
+        // 1. CONNECTED DEVICE HERO CARD (Mode-colored glow + quick Open Remote & Disconnect)
+        heroCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        val heroTopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        heroModeTagTv = TextView(this).apply {
+            textSize = 9.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(7), dp(3), dp(7), dp(3))
+        }
+        disconnectTvBtn = TextView(this).apply {
+            text = "Disconnect"
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(190, 48, 66))
+                cornerRadius = dpF(9f)
+            }
+            visibility = View.GONE
+            setOnClickListener { RemoteTransportManager.disconnectActive(prefs.engineMode) }
+        }
+        attachPressBounce(disconnectTvBtn)
+        heroTopRow.addView(heroModeTagTv)
+        heroTopRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        heroTopRow.addView(disconnectTvBtn)
+        heroCard.addView(heroTopRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+
+        connectedDeviceTv = TextView(this).apply {
+            textSize = 14.5f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        heroCard.addView(connectedDeviceTv, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
+
+        readinessBannerTv = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(Color.argb(200, 212, 226, 248))
+        }
+        heroCard.addView(readinessBannerTv, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+
+        val heroActionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        heroOpenRemoteBtn = TextView(this).apply {
+            text = "Open TV Remote"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setOnClickListener { startActivity(Intent(this@MainActivity, HandheldRemoteActivity::class.java)) }
+        }
+        attachPressBounce(heroOpenRemoteBtn)
+
+        val heroOverlayToggle = TextView(this).apply {
+            text = "Toggle Overlay"
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.rgb(220, 232, 255))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = makeSelectableBg(Color.rgb(34, 44, 78), Color.rgb(20, 26, 50), Color.argb(120, 148, 197, 253), 12f)
+            setOnClickListener {
+                prefs.isSimulatorEnabled = !prefs.isSimulatorEnabled
+                refreshStatus()
+            }
+        }
+        attachPressBounce(heroOverlayToggle)
+
+        heroActionsRow.addView(heroOpenRemoteBtn, LinearLayout.LayoutParams(0, -2, 1.25f).apply { rightMargin = dp(8) })
+        heroActionsRow.addView(heroOverlayToggle, LinearLayout.LayoutParams(0, -2, 1f))
+        heroCard.addView(heroActionsRow)
+
+        root.addView(heroCard, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+
+        // 2. Clean 3 Mode Tabs
+        tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(4), dp(4), dp(4), dp(4))
             background = GradientDrawable().apply {
-                setColor(Color.rgb(16, 24, 50))
-                cornerRadius = dpF(16f)
-                setStroke(dp(1), Color.argb(110, 120, 195, 255))
+                setColor(Color.rgb(15, 20, 42))
+                cornerRadius = dpF(15f)
+                setStroke(dp(1), Color.argb(95, 130, 185, 250))
             }
         }
         tabMobileTestTv = makeTabButton("Mobile Test") { selectEngineTab(RemotePrefs.ENGINE_BROADCAST) }
         tabUniversalTv = makeTabButton("Universal TV") { selectEngineTab(RemotePrefs.ENGINE_UNIVERSAL_HID) }
         tabWifiTv = makeTabButton("Wi-Fi TV") { selectEngineTab(RemotePrefs.ENGINE_WIFI) }
-
         tabBar.addView(tabMobileTestTv, LinearLayout.LayoutParams(0, -2, 1f))
         tabBar.addView(tabUniversalTv, LinearLayout.LayoutParams(0, -2, 1f))
         tabBar.addView(tabWifiTv, LinearLayout.LayoutParams(0, -2, 1f))
         root.addView(tabBar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
 
-        // Connected Device / TV Info Bar
-        val connectedBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = GradientDrawable().apply {
-                setColor(Color.rgb(18, 30, 62))
-                cornerRadius = dpF(14f)
-                setStroke(dp(1), Color.argb(140, 100, 210, 255))
-            }
-        }
-        connectedDeviceTv = TextView(this).apply {
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        disconnectTvBtn = TextView(this).apply {
-            text = "Disconnect"
-            textSize = 10.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            background = GradientDrawable().apply {
-                setColor(Color.rgb(175, 58, 72))
-                cornerRadius = dpF(10f)
-            }
-            visibility = View.GONE
-            setOnClickListener {
-                RemoteTransportManager.disconnectActive(prefs.engineMode)
-            }
-        }
-        connectedBar.addView(connectedDeviceTv, LinearLayout.LayoutParams(0, -2, 1f))
-        connectedBar.addView(disconnectTvBtn, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
-        root.addView(connectedBar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
-
-        // Live Readiness Banner
-        readinessBannerTv = TextView(this).apply {
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(14), dp(11), dp(14), dp(11))
-            background = GradientDrawable().apply {
-                setColor(Color.rgb(22, 36, 70))
-                cornerRadius = dpF(14f)
-                setStroke(dp(1), Color.rgb(72, 185, 255))
-            }
-        }
-        root.addView(readinessBannerTv, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
-
-        // --- TAB PANELS ---
+        // 3. Active Mode Setup Panel
         mobileTestPanel = buildMobileTestPanel()
         universalPanel = buildUniversalTvPanel()
         wifiPanel = buildWifiPanel()
-
         root.addView(mobileTestPanel)
         root.addView(universalPanel)
         root.addView(wifiPanel)
 
-        // --- COMMON CONTROLS ---
-        simToggleTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD }
-        root.addView(makeGlossyCard("MASTER OVERLAY SWITCH", simToggleTv, "Also controllable from Notification Panel & Quick Tile") {
+        // 3B. DEDICATED QUICK LAUNCH TV APPS CARD (Tap to launch • Long-press or Manage to map/add!)
+        root.addView(buildQuickLaunchCard(), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+
+        // 4. COLLAPSIBLE PERMISSIONS CARD (auto-expands only when missing!)
+        permsSummaryTv = TextView(this).apply { textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD }
+        permsChevronTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(175, 200, 238)) }
+        permsSectionContent = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(10), 0, 0) }
+
+        overlayStatusTv = TextView(this).apply { textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD }
+        permsSectionContent.addView(makeInnerCard("DISPLAY OVER OTHER APPS", overlayStatusTv, "Required to float the remote overlay above apps") {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+        })
+
+        accessStatusTv = TextView(this).apply { textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD }
+        permsSectionContent.addView(makeInnerCard("ACCESSIBILITY OVERLAY WATCHER", accessStatusTv, "Watches target app & auto-opens keyboard on EditText focus") {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }.apply { (layoutParams as? LinearLayout.LayoutParams)?.bottomMargin = 0 })
+
+        root.addView(makeCollapsibleSection("SYSTEM PERMISSIONS", permsSummaryTv, permsChevronTv, permsSectionContent) {
+            permsUserToggled = true
+            permsExpanded = !permsExpanded
+            applyCollapsibleState(permsSectionContent, permsChevronTv, permsExpanded)
+        })
+
+        // 5. COLLAPSIBLE OVERLAY & DISPLAY SETTINGS
+        settingsSummaryTv = TextView(this).apply { textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(165, 215, 255)) }
+        settingsChevronTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(175, 200, 238)) }
+        settingsSectionContent = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(10), 0, 0) }
+
+        simToggleTv = TextView(this).apply { textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD }
+        settingsSectionContent.addView(makeInnerCard("MASTER OVERLAY SWITCH", simToggleTv, "Also controllable from Notification Panel & Quick Tile") {
             prefs.isSimulatorEnabled = !prefs.isSimulatorEnabled
             refreshStatus()
         })
 
-        overlayStatusTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD }
-        root.addView(makeGlossyCard("PERMISSION 1: DISPLAY OVER OTHER APPS", overlayStatusTv, "Required to float the remote overlay above apps") {
-            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-        })
-
-        accessStatusTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD }
-        root.addView(makeGlossyCard("PERMISSION 2: ACCESSIBILITY OVERLAY WATCHER", accessStatusTv, "Shows overlay on your Target App & auto-opens QWERTY on EditText focus") {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        })
-
-        targetAppTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(92, 215, 255)) }
-        root.addView(makeGlossyCard("TARGET TV APP LOCK (MOBILE TEST)", targetAppTv, "Floating remote auto-shows ONLY when this app is open") {
+        targetAppTv = TextView(this).apply { textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(92, 215, 255)) }
+        settingsSectionContent.addView(makeInnerCard("TARGET TV APP LOCK (MOBILE TEST)", targetAppTv, "Floating remote auto-shows ONLY when this app is open") {
             showTargetAppPicker()
         })
 
-        modeValueTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(185, 145, 255)) }
-        root.addView(makeGlossyCard("COMPACT PAD MODE", modeValueTv, "Switch between tactile D-Pad keys or Swipe Gesture pad") {
+        modeValueTv = TextView(this).apply { textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(185, 145, 255)) }
+        settingsSectionContent.addView(makeInnerCard("COMPACT PAD MODE", modeValueTv, "Switch between circular D-Pad ring or Swipe trackpad") {
             prefs.overlayMode = if (prefs.overlayMode == RemotePrefs.MODE_DPAD) RemotePrefs.MODE_GESTURE else RemotePrefs.MODE_DPAD
             refreshStatus()
         })
 
-        qwertyDefaultTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(92, 235, 255)) }
-        root.addView(makeGlossyCard("OVERLAY KEYPAD STATE", qwertyDefaultTv, "Toggle Compact D-Pad vs Split D-Pad + QWERTY (or tap ⌨ on overlay)") {
+        qwertyDefaultTv = TextView(this).apply { textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(92, 235, 255)) }
+        settingsSectionContent.addView(makeInnerCard("OVERLAY KEYBOARD STATE", qwertyDefaultTv, "Compact remote vs expanded keyboard below Play/Pause") {
             prefs.overlayExpandedQwerty = !prefs.overlayExpandedQwerty
             refreshStatus()
         })
 
-        autoQwertyTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD }
-        root.addView(makeGlossyCard("AUTO-OPEN QWERTY ON TEXT FOCUS", autoQwertyTv, "Slides D-Pad up & opens QWERTY when Search/EditText is focused; closes on ↵ DONE") {
+        autoQwertyTv = TextView(this).apply { textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD }
+        settingsSectionContent.addView(makeInnerCard("AUTO-OPEN KEYBOARD ON TEXT FOCUS", autoQwertyTv, "Auto-opens when Search/EditText is focused; closes on ↵ DONE") {
             prefs.autoQwertyOnTextFocus = !prefs.autoQwertyOnTextFocus
             refreshStatus()
         })
 
-        overlayScaleTv = TextView(this).apply { textSize = 13f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(165, 215, 255)) }
-        root.addView(makeGlossyCard("OVERLAY SIZE SCALE", overlayScaleTv, "Drag bottom-right corner handle (◢) on overlay to resize (65% - 150%). Auto-expands large when Keypad opens. Tap to reset 100%.") {
+        overlayScaleTv = TextView(this).apply { textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.rgb(165, 215, 255)) }
+        settingsSectionContent.addView(makeInnerCard("OVERLAY SIZE SCALE", overlayScaleTv, "Drag ◢ corner or pinch with 2 fingers (65%–150%). Tap to reset 100%.") {
             prefs.overlayScale = 1.0f
             refreshStatus()
         })
 
-        // Interface Colorful ON/OFF Switch Card (compact slider toggle)
-        colorfulToggleTv = TextView(this).apply {
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-        }
+        // Colorful Theme Switch
+        colorfulToggleTv = TextView(this).apply { textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD }
         colorfulSwitch = Switch(this).apply {
             isChecked = prefs.isColorfulTheme
             showText = false
@@ -301,40 +445,32 @@ class MainActivity : Activity() {
         val colorfulCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(13), dp(14), dp(13))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.rgb(34, 28, 72), Color.rgb(16, 24, 52))
-            ).apply {
-                cornerRadius = dpF(18f)
-                setStroke(dp(1), Color.argb(150, 0, 220, 255))
+            setPadding(dp(12), dp(10), dp(10), dp(10))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(140, 26, 34, 66))
+                cornerRadius = dpF(12f)
+                setStroke(dp(1), Color.argb(95, 130, 185, 250))
             }
             val textCol = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(TextView(this@MainActivity).apply {
                     text = "INTERFACE COLORFUL"
-                    textSize = 10f
+                    textSize = 9.5f
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(Color.rgb(165, 190, 230))
                 })
-                addView(colorfulToggleTv, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(3); bottomMargin = dp(3) })
-                addView(TextView(this@MainActivity).apply {
-                    text = "ON: Vibrant neon TV remote • OFF: Classic dark slate"
-                    textSize = 11f
-                    setTextColor(Color.argb(180, 210, 225, 245))
-                })
+                addView(colorfulToggleTv, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
             }
-            addView(textCol, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(10) })
+            addView(textCol, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) })
             addView(colorfulSwitch, LinearLayout.LayoutParams(-2, -2))
-            setOnClickListener {
-                colorfulSwitch.isChecked = !colorfulSwitch.isChecked
-            }
+            setOnClickListener { colorfulSwitch.isChecked = !colorfulSwitch.isChecked }
         }
-        root.addView(colorfulCard, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+        settingsSectionContent.addView(colorfulCard, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
 
+        // Opacity Slider
         val opacityValueTv = TextView(this).apply {
-            text = "${prefs.overlayOpacity}%"
-            textSize = 13f
+            text = "Overlay Opacity: ${prefs.overlayOpacity}%"
+            textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.rgb(92, 245, 215))
         }
@@ -344,131 +480,329 @@ class MainActivity : Activity() {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     val pct = 35 + p
-                    opacityValueTv.text = "$pct%"
+                    opacityValueTv.text = "Overlay Opacity: $pct%"
                     if (fromUser) prefs.overlayOpacity = pct
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
-        root.addView(LinearLayout(this).apply {
+        settingsSectionContent.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.rgb(28, 42, 82), Color.rgb(16, 24, 52))
-            ).apply {
-                cornerRadius = dpF(18f)
-                setStroke(dp(1), Color.argb(130, 120, 195, 255))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(140, 26, 34, 66))
+                cornerRadius = dpF(12f)
+                setStroke(dp(1), Color.argb(95, 130, 185, 250))
             }
-            addView(TextView(this@MainActivity).apply {
-                text = "OVERLAY OPACITY (35% - 100%)"
-                textSize = 10f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.rgb(165, 190, 230))
-            })
-            addView(opacityValueTv, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4); bottomMargin = dp(6) })
+            addView(opacityValueTv, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
             addView(opacitySeek, LinearLayout.LayoutParams(-1, -2))
-        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+        }, LinearLayout.LayoutParams(-1, -2))
 
-        val testTv = TextView(this).apply {
-            text = "Open TV Focus Test Playground"
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(92, 245, 215))
-        }
-        root.addView(makeGlossyCard("TEST & VERIFY", testTv, "Test Mobile Broadcast D-Pad, auto-QWERTY Search Box, and Focus cards now") {
-            startActivity(Intent(this, TvTestActivity::class.java))
+        root.addView(makeCollapsibleSection("OVERLAY & DISPLAY SETTINGS", settingsSummaryTv, settingsChevronTv, settingsSectionContent) {
+            settingsExpanded = !settingsExpanded
+            applyCollapsibleState(settingsSectionContent, settingsChevronTv, settingsExpanded)
         })
 
-        val launchTv = TextView(this).apply {
-            text = "Launch Locked Target TV App"
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
+        // 6. Side-by-side Quick Actions Footer
+        val toolsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val playgroundBtn = makeActionPill("Focus Playground", false) {
+            startActivity(Intent(this, TvTestActivity::class.java))
         }
-        launchTargetBtn = makeGlossyCard("QUICK LAUNCH", launchTv, "Open your locked Target TV App immediately") {
+        val launchBtn = makeActionPill("Launch Target App", false) {
             launchSelectedTargetApp()
         }
-        root.addView(launchTargetBtn)
+        launchTargetBtn = launchBtn
+        toolsRow.addView(playgroundBtn, LinearLayout.LayoutParams(0, -2, 1f))
+        toolsRow.addView(launchBtn, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(8) })
+        root.addView(toolsRow, LinearLayout.LayoutParams(-1, -2))
 
         scroll.addView(root)
         setContentView(scroll)
     }
 
+    private fun buildQuickLaunchCard(): LinearLayout {
+        val accent = modeAccentColor()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.rgb(24, 30, 62), Color.rgb(13, 18, 38))
+            ).apply {
+                cornerRadius = dpF(16f)
+                setStroke(dp(1), Color.argb(115, 130, 185, 250))
+            }
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(TextView(this@MainActivity).apply {
+                text = "QUICK LAUNCH TV APPS"
+                textSize = 10f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.rgb(165, 195, 238))
+            })
+            shortcutsHintTv = TextView(this@MainActivity).apply {
+                textSize = 10.5f
+                setTextColor(Color.argb(185, 190, 212, 240))
+            }
+            addView(shortcutsHintTv, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
+        }
+
+        val manageBtn = TextView(this).apply {
+            text = "+ Map / Add"
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = makeSelectableBg(
+                brighten(accent, 0.72f),
+                brighten(accent, 0.42f),
+                Color.argb(180, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                10f
+            )
+            setOnClickListener {
+                QuickShortcuts.showManageShortcutsDialog(this@MainActivity, prefs) {
+                    refreshMainShortcuts()
+                }
+            }
+        }
+        attachPressBounce(manageBtn)
+
+        headerRow.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) })
+        headerRow.addView(manageBtn)
+        card.addView(headerRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+
+        mainShortcutsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val stripScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(mainShortcutsRow, FrameLayout.LayoutParams(-1, -1))
+        }
+        card.addView(stripScroll, LinearLayout.LayoutParams(-1, dp(52)))
+        refreshMainShortcuts()
+        return card
+    }
+
+    private fun refreshMainShortcuts() {
+        if (!::mainShortcutsRow.isInitialized) return
+        mainShortcutsRow.removeAllViews()
+        val shortcuts = prefs.quickShortcuts
+        val useWeight = shortcuts.size <= 4
+
+        if (::shortcutsHintTv.isInitialized) {
+            shortcutsHintTv.text = when (prefs.engineMode) {
+                RemotePrefs.ENGINE_WIFI -> "Tap to open on Wi-Fi TV • Long-press to edit"
+                RemotePrefs.ENGINE_UNIVERSAL_HID -> "Map apps for Wi-Fi / Phone • Long-press to edit"
+                else -> "Tap to open shortcut • Long-press to remap"
+            }
+        }
+
+        shortcuts.forEachIndexed { idx, s ->
+            val pill = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = QuickShortcuts.makeShortcutDrawable(s.color, dpF(11f), dp(1))
+                addView(TextView(this@MainActivity).apply {
+                    text = s.shortBadge
+                    textSize = 11f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = s.label
+                    textSize = 9.5f
+                    setTextColor(Color.argb(225, 240, 246, 255))
+                    gravity = Gravity.CENTER
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                setOnClickListener {
+                    QuickShortcuts.launch(this@MainActivity, prefs, s, showToast = true)
+                }
+                setOnLongClickListener {
+                    QuickShortcuts.showEditorDialog(this@MainActivity, prefs, idx) {
+                        refreshMainShortcuts()
+                    }
+                    true
+                }
+            }
+            attachPressBounce(pill, downScale = 0.94f)
+            val lp = if (useWeight) {
+                LinearLayout.LayoutParams(0, -1, 1f).apply {
+                    if (idx < shortcuts.lastIndex) rightMargin = dp(8)
+                }
+            } else {
+                LinearLayout.LayoutParams(dp(84), -1).apply { rightMargin = dp(8) }
+            }
+            mainShortcutsRow.addView(pill, lp)
+        }
+    }
+
+    private fun makeCollapsibleSection(
+        title: String,
+        summaryTv: TextView,
+        chevronTv: TextView,
+        content: LinearLayout,
+        onToggle: () -> Unit
+    ): LinearLayout {
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.rgb(24, 30, 62), Color.rgb(13, 18, 38))
+            ).apply {
+                cornerRadius = dpF(16f)
+                setStroke(dp(1), Color.argb(105, 130, 185, 250))
+            }
+            layoutTransition = LayoutTransition().apply {
+                enableTransitionType(LayoutTransition.CHANGING)
+                enableTransitionType(LayoutTransition.APPEARING)
+                enableTransitionType(LayoutTransition.DISAPPEARING)
+                setDuration(190L)
+            }
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val leftCol = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(TextView(this@MainActivity).apply {
+                    text = title
+                    textSize = 10f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.rgb(165, 190, 230))
+                })
+                addView(summaryTv, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
+            }
+            addView(leftCol, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(chevronTv, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
+            setOnClickListener { onToggle() }
+        }
+        attachPressBounce(header, 0.98f)
+        wrapper.addView(header)
+        wrapper.addView(content)
+        return wrapper.apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
+        }
+    }
+
+    private fun applyCollapsibleState(content: View, chevronTv: TextView, expanded: Boolean) {
+        content.visibility = if (expanded) View.VISIBLE else View.GONE
+        chevronTv.text = if (expanded) "▾" else "▸"
+    }
+
+    private fun makeInnerCard(title: String, valueView: TextView, subtitle: String, onClick: () -> Unit): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = makeSelectableBg(Color.argb(150, 28, 38, 72), Color.argb(150, 18, 24, 48), Color.argb(90, 130, 185, 250), 12f)
+            addView(TextView(this@MainActivity).apply {
+                text = title
+                textSize = 9.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.rgb(165, 190, 230))
+            })
+            addView(valueView, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(3); bottomMargin = dp(2) })
+            addView(TextView(this@MainActivity).apply {
+                text = subtitle
+                textSize = 10.5f
+                setTextColor(Color.argb(175, 205, 222, 245))
+            })
+            setOnClickListener { onClick() }
+        }
+        attachPressBounce(card, 0.98f)
+        return card.apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) }
+        }
+    }
+
     private fun buildMobileTestPanel(): LinearLayout {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val infoTv = TextView(this).apply {
-            text = "Active • Keeps Gboard untouched! Direct Local Broadcast."
-            textSize = 13f
+            text = "Gboard stays untouched • Direct Local Broadcast"
+            textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(88, 245, 165))
+            setTextColor(Color.rgb(52, 211, 153))
         }
-        box.addView(makeGlossyCard(
-            "MODE 1: MOBILE TEST (LOCAL BROADCAST)",
-            infoTv,
-            "Test your Android TV app directly on your phone using TvRemoteBridge.kt. Tap here to view & copy the helper code."
-        ) {
-            showTvBridgeCodeDialog()
-        })
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = makeSelectableBg(Color.rgb(18, 36, 48), Color.rgb(12, 22, 34), Color.argb(145, 52, 211, 153), 16f)
+            addView(TextView(this@MainActivity).apply {
+                text = "MODE 1: MOBILE TEST BRIDGE"
+                textSize = 9.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.rgb(110, 231, 183))
+            })
+            addView(infoTv, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(3); bottomMargin = dp(3) })
+            addView(TextView(this@MainActivity).apply {
+                text = "Tap to view & copy TvRemoteBridge.kt for testing your TV app on this phone."
+                textSize = 11f
+                setTextColor(Color.argb(190, 208, 228, 240))
+            })
+            setOnClickListener { showTvBridgeCodeDialog() }
+        }
+        attachPressBounce(card, 0.98f)
+        box.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         return box
     }
 
     private fun buildUniversalTvPanel(): LinearLayout {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.rgb(34, 38, 86), Color.rgb(18, 22, 54))
+                intArrayOf(Color.rgb(34, 28, 76), Color.rgb(16, 18, 48))
             ).apply {
-                cornerRadius = dpF(18f)
-                setStroke(dp(1), Color.argb(145, 168, 175, 255))
+                cornerRadius = dpF(16f)
+                setStroke(dp(1), Color.argb(150, 167, 139, 250))
             }
         }
         card.addView(TextView(this).apply {
-            text = "MODE 2: UNIVERSAL TV REMOTE (BLUETOOTH HID • NO TV CODE)"
-            textSize = 10f
+            text = "MODE 2: UNIVERSAL BLUETOOTH HID (ZERO TV CODE)"
+            textSize = 9.5f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(185, 195, 255))
+            setTextColor(Color.rgb(196, 181, 253))
         })
-
         hidDeviceTv = TextView(this).apply {
-            textSize = 13f
+            textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             setPadding(0, dp(4), 0, dp(2))
         }
         card.addView(hidDeviceTv)
-
         hidStatusTv = TextView(this).apply {
-            textSize = 12f
+            textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
             setPadding(0, 0, 0, dp(8))
         }
         card.addView(hidStatusTv)
 
-        card.addView(TextView(this).apply {
-            text = "Works like a real physical remote on the ENTIRE TV (Home, Settings, YouTube, Netflix, Volume, Power & Typing). Zero app code needed on TV! (Android 9+)"
-            textSize = 11f
-            setTextColor(Color.argb(195, 215, 225, 255))
-            setPadding(0, 0, 0, dp(10))
-        })
-
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row1.addView(makeActionPill("1. Make Discoverable", false) {
             ensureBtDiscoverPermissionAndAdvertise()
         }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
-
         row1.addView(makeActionPill("2. Pick Paired TV", false) {
             ensureBtConnectPermissionAndPick()
         }, LinearLayout.LayoutParams(0, -2, 1f))
-        card.addView(row1, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        card.addView(row1, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
 
-        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row2.addView(makeActionPill("3. Connect TV Remote", true) {
+        card.addView(makeActionPill("3. Connect TV Remote", true, RemotePrefs.ENGINE_UNIVERSAL_HID) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
             ) {
@@ -476,42 +810,35 @@ class MainActivity : Activity() {
             } else {
                 BluetoothHidController.connect(this, prefs.hidDeviceAddress, prefs.hidDeviceName)
             }
-        }, LinearLayout.LayoutParams(0, -2, 1.4f).apply { rightMargin = dp(6) })
+        }, LinearLayout.LayoutParams(-1, -2))
 
-        row2.addView(makeActionPill("Open Remote", false) {
-            startActivity(Intent(this, HandheldRemoteActivity::class.java))
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        card.addView(row2)
-
-        box.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+        box.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         return box
     }
 
     private fun buildWifiPanel(): LinearLayout {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.rgb(28, 42, 82), Color.rgb(16, 24, 52))
+                intArrayOf(Color.rgb(18, 38, 66), Color.rgb(12, 22, 46))
             ).apply {
-                cornerRadius = dpF(18f)
-                setStroke(dp(1), Color.argb(130, 120, 195, 255))
+                cornerRadius = dpF(16f)
+                setStroke(dp(1), Color.argb(150, 0, 229, 255))
             }
         }
         card.addView(TextView(this).apply {
-            text = "MODE 3: WI-FI TV REMOTE (MANUAL PAIRING + AUTO-QWERTY)"
-            textSize = 10f
+            text = "MODE 3: WI-FI TV BRIDGE (MANUAL PAIRING)"
+            textSize = 9.5f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(165, 190, 230))
+            setTextColor(Color.rgb(125, 240, 255))
         })
-
         wifiStatusTv = TextView(this).apply {
-            textSize = 13f
+            textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(4), 0, dp(8))
+            setPadding(0, dp(4), 0, dp(6))
         }
         card.addView(wifiStatusTv)
 
@@ -520,30 +847,33 @@ class MainActivity : Activity() {
             hint = "TV IP (or IP:Port)"
             setText(prefs.wifiHost)
             setTextColor(Color.WHITE)
-            setHintTextColor(Color.argb(150, 180, 210, 245))
+            setHintTextColor(Color.argb(145, 180, 210, 245))
             setSingleLine(true)
+            textSize = 12.5f
             inputType = InputType.TYPE_CLASS_TEXT
         }
         wifiPortInput = EditText(this).apply {
             hint = "Port"
             setText(prefs.wifiPort.toString())
             setTextColor(Color.WHITE)
-            setHintTextColor(Color.argb(150, 180, 210, 245))
+            setHintTextColor(Color.argb(145, 180, 210, 245))
             setSingleLine(true)
+            textSize = 12.5f
             inputType = InputType.TYPE_CLASS_NUMBER
         }
         wifiPairInput = EditText(this).apply {
-            hint = "Pair PIN"
+            hint = "PIN"
             setText(prefs.wifiPairCode)
             setTextColor(Color.WHITE)
-            setHintTextColor(Color.argb(150, 180, 210, 245))
+            setHintTextColor(Color.argb(145, 180, 210, 245))
             setSingleLine(true)
+            textSize = 12.5f
             inputType = InputType.TYPE_CLASS_TEXT
         }
         inputRow.addView(wifiHostInput, LinearLayout.LayoutParams(0, -2, 2.0f).apply { rightMargin = dp(6) })
-        inputRow.addView(wifiPortInput, LinearLayout.LayoutParams(0, -2, 1.0f).apply { rightMargin = dp(6) })
-        inputRow.addView(wifiPairInput, LinearLayout.LayoutParams(0, -2, 1.0f))
-        card.addView(inputRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        inputRow.addView(wifiPortInput, LinearLayout.LayoutParams(0, -2, 0.95f).apply { rightMargin = dp(6) })
+        inputRow.addView(wifiPairInput, LinearLayout.LayoutParams(0, -2, 0.85f))
+        card.addView(inputRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
 
         val saveWifiInputs = {
             var rawHost = wifiHostInput.text.toString().trim()
@@ -563,47 +893,52 @@ class MainActivity : Activity() {
         }
 
         val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnRow.addView(makeActionPill("Connect Wi-Fi", true) {
+        btnRow.addView(makeActionPill("Connect Wi-Fi", true, RemotePrefs.ENGINE_WIFI) {
             saveWifiInputs()
             RemoteTransportManager.connectWifi(prefs.wifiHost, prefs.wifiPort, prefs.wifiPairCode)
-        }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
-
-        btnRow.addView(makeActionPill("Open Remote", false) {
-            saveWifiInputs()
-            startActivity(Intent(this, HandheldRemoteActivity::class.java))
-        }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
-
+        }, LinearLayout.LayoutParams(0, -2, 1.3f).apply { rightMargin = dp(6) })
         btnRow.addView(makeActionPill("TV Code", false) {
             showTvBridgeCodeDialog()
-        }, LinearLayout.LayoutParams(-2, -2))
-
+        }, LinearLayout.LayoutParams(0, -2, 0.8f))
         card.addView(btnRow)
-        box.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+
+        box.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         return box
     }
 
     private fun makeTabButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
         text = label
-        textSize = 12f
-        typeface = Typeface.DEFAULT_BOLD
-        gravity = Gravity.CENTER
-        setPadding(dp(6), dp(10), dp(6), dp(10))
-        setOnClickListener { onClick() }
-    }
-
-    private fun makeActionPill(label: String, primary: Boolean, onClick: () -> Unit): TextView = TextView(this).apply {
-        text = label
         textSize = 11.5f
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
-        setTextColor(Color.WHITE)
-        setPadding(dp(10), dp(10), dp(10), dp(10))
-        background = GradientDrawable().apply {
-            setColor(if (primary) Color.rgb(48, 132, 238) else Color.rgb(38, 56, 102))
-            cornerRadius = dpF(12f)
-            setStroke(dp(1), Color.argb(140, 165, 215, 255))
-        }
+        setPadding(dp(6), dp(9), dp(6), dp(9))
         setOnClickListener { onClick() }
+        attachPressBounce(this, 0.94f)
+    }
+
+    private fun makeActionPill(
+        label: String,
+        primary: Boolean,
+        accentEngine: String = prefs.engineMode,
+        onClick: () -> Unit
+    ): TextView {
+        val accent = modeAccentColor(accentEngine)
+        return TextView(this).apply {
+            text = label
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = makeSelectableBg(
+                topCol = if (primary) brighten(accent, 0.72f) else Color.rgb(34, 46, 82),
+                botCol = if (primary) brighten(accent, 0.42f) else Color.rgb(20, 28, 52),
+                strokeCol = if (primary) Color.argb(215, 255, 255, 255) else Color.argb(120, 148, 197, 253),
+                cornerDp = 11f
+            )
+            setOnClickListener { onClick() }
+            attachPressBounce(this, 0.95f)
+        }
     }
 
     private fun selectEngineTab(engine: String) {
@@ -617,116 +952,107 @@ class MainActivity : Activity() {
         refreshStatus()
     }
 
-    private fun makeGlossyCard(title: String, valueView: TextView, subtitle: String, onClick: () -> Unit): View {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.rgb(28, 42, 82), Color.rgb(16, 24, 52))
-            ).apply {
-                cornerRadius = dpF(18f)
-                setStroke(dp(1), Color.argb(130, 120, 195, 255))
-            }
-            addView(TextView(this@MainActivity).apply {
-                text = title
-                textSize = 10f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.rgb(165, 190, 230))
-            })
-            addView(valueView, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4); bottomMargin = dp(4) })
-            addView(TextView(this@MainActivity).apply {
-                text = subtitle
-                textSize = 11f
-                setTextColor(Color.argb(180, 210, 225, 245))
-            })
-            setOnClickListener { onClick() }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
-        }
-    }
-
-    private fun styleTab(tv: TextView, active: Boolean) {
+    private fun styleTab(tv: TextView, active: Boolean, accent: Int) {
         tv.setTextColor(if (active) Color.WHITE else Color.rgb(160, 185, 225))
         tv.background = if (active) {
-            GradientDrawable().apply {
-                setColor(Color.rgb(48, 132, 238))
-                cornerRadius = dpF(12f)
+            GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(brighten(accent, 0.72f), brighten(accent, 0.42f))
+            ).apply {
+                cornerRadius = dpF(11f)
+                setStroke(dp(1), Color.argb(210, 255, 255, 255))
             }
-        } else {
-            null
-        }
+        } else null
     }
 
     private fun refreshStatus() {
         val engine = prefs.engineMode
-        styleTab(tabMobileTestTv, engine == RemotePrefs.ENGINE_BROADCAST)
-        styleTab(tabUniversalTv, engine == RemotePrefs.ENGINE_UNIVERSAL_HID)
-        styleTab(tabWifiTv, engine == RemotePrefs.ENGINE_WIFI)
+        val accent = modeAccentColor(engine)
+
+        // Hero card mode styling
+        heroCard.background = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(
+                Color.argb(225, 24, 28, 60),
+                Color.argb(225, 12, 16, 36)
+            )
+        ).apply {
+            cornerRadius = dpF(20f)
+            setStroke(dp(1), Color.argb(210, Color.red(accent), Color.green(accent), Color.blue(accent)))
+        }
+        heroModeTagTv.text = when (engine) {
+            RemotePrefs.ENGINE_UNIVERSAL_HID -> "UNIVERSAL BT HID"
+            RemotePrefs.ENGINE_WIFI -> "WI-FI TV BRIDGE"
+            else -> "MOBILE TEST MODE"
+        }
+        heroModeTagTv.setTextColor(accent)
+        heroModeTagTv.background = GradientDrawable().apply {
+            setColor(Color.argb(46, Color.red(accent), Color.green(accent), Color.blue(accent)))
+            cornerRadius = dpF(7f)
+            setStroke(dp(1), Color.argb(165, Color.red(accent), Color.green(accent), Color.blue(accent)))
+        }
+        heroOpenRemoteBtn.background = makeSelectableBg(
+            brighten(accent, 0.76f),
+            brighten(accent, 0.44f),
+            Color.argb(220, 255, 255, 255),
+            12f
+        )
+
+        styleTab(tabMobileTestTv, engine == RemotePrefs.ENGINE_BROADCAST, modeAccentColor(RemotePrefs.ENGINE_BROADCAST))
+        styleTab(tabUniversalTv, engine == RemotePrefs.ENGINE_UNIVERSAL_HID, modeAccentColor(RemotePrefs.ENGINE_UNIVERSAL_HID))
+        styleTab(tabWifiTv, engine == RemotePrefs.ENGINE_WIFI, modeAccentColor(RemotePrefs.ENGINE_WIFI))
 
         mobileTestPanel.visibility = if (engine == RemotePrefs.ENGINE_BROADCAST) View.VISIBLE else View.GONE
         universalPanel.visibility = if (engine == RemotePrefs.ENGINE_UNIVERSAL_HID) View.VISIBLE else View.GONE
         wifiPanel.visibility = if (engine == RemotePrefs.ENGINE_WIFI) View.VISIBLE else View.GONE
 
+        // Permissions state & smart auto-collapse
         val canOverlay = Settings.canDrawOverlays(this)
-        overlayStatusTv.text = if (canOverlay) "✓ Granted" else "Tap to Grant Overlay Permission"
-        overlayStatusTv.setTextColor(if (canOverlay) Color.rgb(88, 245, 165) else Color.rgb(255, 130, 130))
-
         val accessEnabled = isAccessibilityEnabled()
-        accessStatusTv.text = if (accessEnabled) "✓ Active" else "Tap to Enable TV Remote Overlay Watcher"
-        accessStatusTv.setTextColor(if (accessEnabled) Color.rgb(88, 245, 165) else Color.rgb(255, 195, 95))
+        val permCount = (if (canOverlay) 1 else 0) + (if (accessEnabled) 1 else 0)
+
+        overlayStatusTv.text = if (canOverlay) "✓ Granted" else "Tap to Grant Overlay Permission"
+        overlayStatusTv.setTextColor(if (canOverlay) Color.rgb(74, 240, 162) else Color.rgb(255, 130, 130))
+        accessStatusTv.text = if (accessEnabled) "✓ Active" else "Tap to Enable Overlay Watcher"
+        accessStatusTv.setTextColor(if (accessEnabled) Color.rgb(74, 240, 162) else Color.rgb(255, 195, 95))
+
+        permsSummaryTv.text = if (permCount == 2) "✓ 2/2 Ready" else "⚠ $permCount/2 Granted — tap to set up"
+        permsSummaryTv.setTextColor(if (permCount == 2) Color.rgb(74, 240, 162) else Color.rgb(255, 195, 95))
+        if (!permsUserToggled) {
+            permsExpanded = permCount < 2
+        }
+        applyCollapsibleState(permsSectionContent, permsChevronTv, permsExpanded)
 
         when {
-            !canOverlay && engine == RemotePrefs.ENGINE_BROADCAST -> {
-                readinessBannerTv.text = "Step 1 needed: Grant Display Over Other Apps to show the floating remote."
-                readinessBannerTv.setTextColor(Color.rgb(255, 165, 145))
-            }
-            !accessEnabled && engine == RemotePrefs.ENGINE_BROADCAST -> {
-                readinessBannerTv.text = "Step 2 needed: Enable Accessibility Watcher so the remote shows on your TV app."
-                readinessBannerTv.setTextColor(Color.rgb(255, 205, 115))
-            }
-            engine == RemotePrefs.ENGINE_BROADCAST -> {
-                readinessBannerTv.text = "✓ Mobile Test Ready • Gboard stays untouched. Add TvRemoteBridge.kt to your TV app!"
-                readinessBannerTv.setTextColor(Color.rgb(88, 245, 165))
-            }
-            engine == RemotePrefs.ENGINE_UNIVERSAL_HID -> {
-                readinessBannerTv.text = "Universal TV Remote • Controls Home, YouTube, Netflix, Settings & Volume — zero TV code!"
-                readinessBannerTv.setTextColor(Color.rgb(185, 195, 255))
-            }
-            else -> {
-                readinessBannerTv.text = "Wi-Fi TV Mode • Enter TV IP, Port & PIN to connect with two-way auto-QWERTY."
-                readinessBannerTv.setTextColor(Color.rgb(92, 225, 255))
-            }
+            !canOverlay && engine == RemotePrefs.ENGINE_BROADCAST ->
+                readinessBannerTv.text = "Grant Display Over Other Apps to show the floating remote."
+            !accessEnabled && engine == RemotePrefs.ENGINE_BROADCAST ->
+                readinessBannerTv.text = "Enable Accessibility Watcher for auto-show & auto-keyboard."
+            engine == RemotePrefs.ENGINE_BROADCAST ->
+                readinessBannerTv.text = "Gboard stays untouched • Ready for TvRemoteBridge.kt testing."
+            engine == RemotePrefs.ENGINE_UNIVERSAL_HID ->
+                readinessBannerTv.text = "Controls Home, YouTube, Netflix & Volume with zero TV code."
+            else ->
+                readinessBannerTv.text = "Enter TV IP, Port & PIN below for two-way auto-keyboard."
         }
 
         val enabled = prefs.isSimulatorEnabled
         simToggleTv.text = if (enabled) "● ON (Overlay Active)" else "○ OFF (Paused)"
-        simToggleTv.setTextColor(if (enabled) Color.rgb(88, 245, 165) else Color.rgb(255, 165, 110))
+        simToggleTv.setTextColor(if (enabled) Color.rgb(74, 240, 162) else Color.rgb(255, 165, 110))
 
-        modeValueTv.text = if (prefs.overlayMode == RemotePrefs.MODE_DPAD) {
-            "Glossy D-Pad Buttons (▲ ▼ ◀ ▶ OK)"
-        } else {
-            "Glossy Gesture Trackpad (Swipe / Tap OK)"
-        }
-
-        qwertyDefaultTv.text = if (prefs.overlayExpandedQwerty) {
-            "Split Mode (Compact D-Pad Top + QWERTY Bottom)"
-        } else {
-            "Compact D-Pad (Tap ⌨ on remote to expand QWERTY)"
-        }
-
-        autoQwertyTv.text = if (prefs.autoQwertyOnTextFocus) {
-            "● ON (Auto-Switch on Search / EditText)"
-        } else {
-            "○ OFF (Manual ⌨ Toggle Only)"
-        }
-        autoQwertyTv.setTextColor(if (prefs.autoQwertyOnTextFocus) Color.rgb(88, 245, 165) else Color.rgb(180, 195, 220))
-
+        val padShort = if (prefs.overlayMode == RemotePrefs.MODE_DPAD) "D-Pad" else "Swipe"
+        modeValueTv.text = if (prefs.overlayMode == RemotePrefs.MODE_DPAD) "Circular D-Pad Ring (▲ ▼ ◀ ▶ OK)" else "Swipe Gesture Trackpad"
+        qwertyDefaultTv.text = if (prefs.overlayExpandedQwerty) "Expanded (Keyboard open below Play)" else "Compact (Tap Open Keyboard on remote)"
+        autoQwertyTv.text = if (prefs.autoQwertyOnTextFocus) "● ON (Auto-Switch on Search / EditText)" else "○ OFF (Manual Toggle Only)"
+        autoQwertyTv.setTextColor(if (prefs.autoQwertyOnTextFocus) Color.rgb(74, 240, 162) else Color.rgb(180, 195, 220))
         overlayScaleTv.text = "${(prefs.overlayScale * 100).toInt()}% Scale (Tap to Reset 100%)"
+
+        settingsSummaryTv.text = "$padShort • ${(prefs.overlayScale * 100).toInt()}% scale • ${prefs.overlayOpacity}% opacity • Overlay ${if (enabled) "ON" else "OFF"}"
+        applyCollapsibleState(settingsSectionContent, settingsChevronTv, settingsExpanded)
 
         val isColorful = prefs.isColorfulTheme
         colorfulToggleTv.text = if (isColorful) "● ON (Vibrant Neon Remote)" else "○ OFF (Classic Dark Slate)"
-        colorfulToggleTv.setTextColor(if (isColorful) Color.rgb(0, 242, 254) else Color.rgb(190, 200, 220))
+        colorfulToggleTv.setTextColor(if (isColorful) accent else Color.rgb(190, 200, 220))
         if (::colorfulSwitch.isInitialized && colorfulSwitch.isChecked != isColorful) {
             suppressColorfulSwitch = true
             colorfulSwitch.isChecked = isColorful
@@ -735,8 +1061,8 @@ class MainActivity : Activity() {
         if (::rootScroll.isInitialized) {
             rootScroll.background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                if (isColorful) intArrayOf(Color.rgb(20, 16, 48), Color.rgb(8, 12, 28))
-                else intArrayOf(Color.rgb(12, 18, 38), Color.rgb(6, 10, 22))
+                if (isColorful) intArrayOf(Color.rgb(18, 16, 44), Color.rgb(7, 10, 24))
+                else intArrayOf(Color.rgb(12, 16, 28), Color.rgb(6, 9, 18))
             )
         }
 
@@ -753,38 +1079,22 @@ class MainActivity : Activity() {
             targetAppTv.text = "$appLabel ($pkg)"
             launchTargetBtn.visibility = View.VISIBLE
         }
+        refreshMainShortcuts()
         refreshConnectionStatuses()
     }
 
     private fun refreshConnectionStatuses() {
         val summary = RemoteTransportManager.getConnectionSummary(this, prefs)
         connectedDeviceTv.text = "● ${summary.fullBanner}"
-        connectedDeviceTv.setTextColor(
-            if (summary.isActive) Color.rgb(88, 245, 165)
-            else Color.rgb(255, 195, 95)
-        )
-        disconnectTvBtn.visibility = if (RemoteTransportManager.isExternalConnected(prefs.engineMode)) {
-            View.VISIBLE
-        } else {
-            View.GONE
-        }
+        connectedDeviceTv.setTextColor(if (summary.isActive) Color.rgb(74, 240, 162) else Color.rgb(255, 195, 95))
+        disconnectTvBtn.visibility = if (RemoteTransportManager.isExternalConnected(prefs.engineMode)) View.VISIBLE else View.GONE
 
-        hidDeviceTv.text = if (prefs.hidDeviceName.isNotBlank()) {
-            "Paired TV: ${prefs.hidDeviceName} (${prefs.hidDeviceAddress})"
-        } else {
-            "No TV Selected (Pair once via TV Bluetooth Settings)"
-        }
+        hidDeviceTv.text = if (prefs.hidDeviceName.isNotBlank()) "Paired TV: ${prefs.hidDeviceName}" else "No TV Selected yet"
         hidStatusTv.text = "Status: ${BluetoothHidController.status}"
-        hidStatusTv.setTextColor(
-            if (BluetoothHidController.isConnected()) Color.rgb(88, 245, 165)
-            else Color.rgb(255, 195, 95)
-        )
+        hidStatusTv.setTextColor(if (BluetoothHidController.isConnected()) Color.rgb(74, 240, 162) else Color.rgb(255, 195, 95))
 
         wifiStatusTv.text = "Status: ${RemoteTransportManager.wifiStatus}"
-        wifiStatusTv.setTextColor(
-            if (RemoteTransportManager.isWifiConnected()) Color.rgb(88, 245, 165)
-            else Color.rgb(255, 195, 95)
-        )
+        wifiStatusTv.setTextColor(if (RemoteTransportManager.isWifiConnected()) Color.rgb(74, 240, 162) else Color.rgb(255, 195, 95))
     }
 
     private fun ensureBtConnectPermissionAndPick() {
@@ -897,9 +1207,7 @@ class MainActivity : Activity() {
         if (prefs.isGlobalTarget()) return
         val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
             ?: packageManager.getLeanbackLaunchIntentForPackage(pkg)
-        if (launchIntent != null) {
-            startActivity(launchIntent)
-        }
+        if (launchIntent != null) startActivity(launchIntent)
     }
 
     private fun showTargetAppPicker() {
@@ -939,12 +1247,8 @@ class MainActivity : Activity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 val q = s?.toString()?.trim()?.lowercase() ?: ""
-                filtered = if (q.isEmpty()) {
-                    allEntries
-                } else {
-                    allEntries.filter {
-                        it.first.lowercase().contains(q) || it.second.lowercase().contains(q)
-                    }
+                filtered = if (q.isEmpty()) allEntries else allEntries.filter {
+                    it.first.lowercase().contains(q) || it.second.lowercase().contains(q)
                 }
                 adapter.clear()
                 adapter.addAll(filtered.map {

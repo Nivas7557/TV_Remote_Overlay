@@ -84,6 +84,17 @@ class RemoteAccessibilityService : AccessibilityService() {
                 prefs.overlayCollapsed = !prefs.overlayCollapsed
             },
             onHideOverlay = { prefs.isSimulatorEnabled = false },
+            onLaunchShortcut = { shortcut ->
+                QuickShortcuts.launch(this, prefs, shortcut, showToast = true)
+            },
+            onManageShortcut = { editIndex ->
+                val intent = Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    putExtra(MainActivity.EXTRA_OPEN_SHORTCUTS, true)
+                    if (editIndex != null) putExtra(MainActivity.EXTRA_EDIT_SHORTCUT_INDEX, editIndex)
+                }
+                startActivity(intent)
+            },
             getEngineBadgeLabel = ::currentEngineBadge,
             getConnectionSummary = { RemoteTransportManager.getConnectionSummary(this, prefs) }
         )

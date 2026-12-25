@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
@@ -13,6 +14,7 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.os.Build
@@ -24,11 +26,14 @@ import android.view.GestureDetector
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
@@ -47,6 +52,8 @@ class GlossyRemoteOverlay(
     private val onCloseQwerty: () -> Unit,
     private val onToggleCollapse: () -> Unit,
     private val onHideOverlay: () -> Unit,
+    private val onLaunchShortcut: (QuickShortcut) -> Unit,
+    private val onManageShortcut: (Int?) -> Unit,
     private val getEngineBadgeLabel: () -> Pair<String, Int>,
     private val getConnectionSummary: () -> RemoteTransportManager.ConnectionSummary
 ) {
@@ -64,6 +71,10 @@ class GlossyRemoteOverlay(
         private const val SHELL_PAD_V_DP = 8
         private const val MIN_SCALE = 0.65f
         private const val MAX_SCALE = 1.50f
+        private const val IDLE_DIM_DELAY_MS = 4500L
+        private const val IDLE_DIM_ALPHA = 0.42f
+        private const val EDGE_SNAP_THRESHOLD_DP = 28
+        private const val EDGE_SNAP_MARGIN_DP = 6
     }
 
     private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -77,7 +88,6 @@ class GlossyRemoteOverlay(
     private var engineBadgeView: TextView? = null
     private var devicePillView: TextView? = null
     private var modeChipView: TextView? = null
-    private var padSlotView: FrameLayout? = null
     private var dpadView: View? = null
     private var swipePadView: View? = null
     private var keyboardToggleBtn: TextView? = null
@@ -87,29 +97,64 @@ class GlossyRemoteOverlay(
     private var baseWidthPx = 0
     private var baseClosedHeightPx = 0
     private var keyboardFullHeightPx = 0
+    private var sideKbWidthPx = 0
     private var keyboardProgress = 0f
     private var currentScale = 1f
 
     private var builtCollapsed = false
     private var builtColorful = true
     private var builtLandscape = false
+    private var builtEngineMode = ""
+    private var builtShortcutsHash = 0
     private var currentMode = RemotePrefs.MODE_DPAD
     private var keyboardTargetOpen = false
 
     private var scaleAnimator: ValueAnimator? = null
     private var keyboardAnimator: ValueAnimator? = null
+    private var snapAnimator: ValueAnimator? = null
     private var isResizing = false
+    private var isDragging = false
+
+    private val idleDimRunnable = Runnable {
+        if (!isResizing && !isDragging) {
+            val activeView: View? = shellView ?: rootView?.getChildAt(0)
+            val target = min(activeViewAlpha(), IDLE_DIM_ALPHA)
+            activeView?.animate()?.alpha(target)?.setDuration(420L)?.start()
+        }
+    }
 
     private fun dp(v: Float): Float = v * density
     private fun dpI(v: Int): Int = (v * density).toInt()
+    private fun activeViewAlpha(): Float = prefs.overlayOpacity.coerceIn(35, 100) / 100f
 
-    private fun applyFixedSp(tv: TextView, sp: Float) {
-        // Keep remote typography locked to the shell's base coordinate grid so GPU scaling stays uniform.
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, sp)
+    private fun modeAccentColor(): Int = when (prefs.engineMode) {
+        RemotePrefs.ENGINE_UNIVERSAL_HID -> Color.rgb(167, 139, 250) // Violet
+        RemotePrefs.ENGINE_WIFI -> Color.rgb(0, 229, 255)            // Cyan
+        else -> Color.rgb(52, 211, 153)                              // Emerald
     }
 
+    private fun applyFixedDp(tv: TextView, sizeDp: Float) {
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeDp)
+    }
+
+    private fun pokeIdleTimer() {
+        handler.removeCallbacks(idleDimRunnable)
+        val activeView: View? = shellView ?: rootView?.getChildAt(0)
+        val fullAlpha = activeViewAlpha()
+        if (activeView != null && activeView.alpha < fullAlpha - 0.02f) {
+            activeView.animate().cancel()
+            activeView.animate().alpha(fullAlpha).setDuration(140L).start()
+        }
+        handler.postDelayed(idleDimRunnable, IDLE_DIM_DELAY_MS)
+    }
+
+    private fun currentUnscaledWidth(): Int =
+        if (builtLandscape) (baseWidthPx + sideKbWidthPx * keyboardProgress).toInt().coerceAtLeast(1)
+        else baseWidthPx.coerceAtLeast(1)
+
     private fun currentUnscaledHeight(): Int =
-        (baseClosedHeightPx + keyboardFullHeightPx * keyboardProgress).toInt().coerceAtLeast(1)
+        if (builtLandscape) baseClosedHeightPx.coerceAtLeast(1)
+        else (baseClosedHeightPx + keyboardFullHeightPx * keyboardProgress).toInt().coerceAtLeast(1)
 
     private fun maxFitScale(unscaledW: Int, unscaledH: Int): Float {
         val dm = ctx.resources.displayMetrics
@@ -123,11 +168,12 @@ class GlossyRemoteOverlay(
     fun isShowing(): Boolean = rootView != null
 
     fun updateOpacity(pct: Int) {
-        shellView?.alpha = pct.coerceIn(35, 100) / 100f
+        val a = pct.coerceIn(35, 100) / 100f
+        (shellView ?: rootView?.getChildAt(0))?.alpha = a
+        pokeIdleTimer()
     }
 
     fun refreshBadges() {
-        val isColorful = prefs.isColorfulTheme
         engineBadgeView?.let { badge ->
             val (label, accentColor) = getEngineBadgeLabel()
             badge.text = label
@@ -141,7 +187,7 @@ class GlossyRemoteOverlay(
             val info = getConnectionSummary()
             val dotColor = if (info.isActive) Color.rgb(74, 240, 162) else Color.rgb(255, 184, 96)
             pill.text = "● ${info.shortPill}"
-            pill.setTextColor(if (isColorful) dotColor else Color.argb(230, Color.red(dotColor), Color.green(dotColor), Color.blue(dotColor)))
+            pill.setTextColor(dotColor)
         }
     }
 
@@ -149,15 +195,20 @@ class GlossyRemoteOverlay(
         val wantCollapsed = prefs.overlayCollapsed
         val wantColorful = prefs.isColorfulTheme
         val wantLandscape = ctx.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val wantEngine = prefs.engineMode
+        val wantShortcuts = prefs.quickShortcuts
+        val wantShortcutsHash = wantShortcuts.hashCode()
         val wantMode = prefs.overlayMode
         val wantQwerty = prefs.overlayExpandedQwerty
         val wantScale = prefs.overlayScale.coerceIn(MIN_SCALE, MAX_SCALE)
 
-        // Reuse existing window cleanly — zero removeView/addView flicker on resize, mode, or keyboard toggles!
+        // Reuse existing window cleanly — zero removeView/addView flicker!
         if (rootView != null &&
             builtCollapsed == wantCollapsed &&
             builtColorful == wantColorful &&
-            builtLandscape == wantLandscape
+            builtLandscape == wantLandscape &&
+            builtEngineMode == wantEngine &&
+            builtShortcutsHash == wantShortcutsHash
         ) {
             updateOpacity(prefs.overlayOpacity)
             if (wantCollapsed) {
@@ -165,24 +216,20 @@ class GlossyRemoteOverlay(
                 return
             }
             refreshBadges()
-            if (currentMode != wantMode) {
-                switchPadMode(wantMode)
-            }
-            if (keyboardTargetOpen != wantQwerty) {
-                setKeyboardOpen(wantQwerty, animate = true)
-            }
-            if (!isResizing && abs(currentScale - wantScale) > 0.01f) {
-                animateScaleTo(wantScale)
-            }
+            if (currentMode != wantMode) switchPadMode(wantMode)
+            if (keyboardTargetOpen != wantQwerty) setKeyboardOpen(wantQwerty, animate = true)
+            if (!isResizing && abs(currentScale - wantScale) > 0.01f) animateScaleTo(wantScale)
             return
         }
 
-        // Structural rebuild only on initial attach, collapse<->expand pill, theme change, or rotation.
+        // Full rebuild only on initial attach, collapse<->expand pill, theme/mode change, or rotation.
         hide()
 
         builtCollapsed = wantCollapsed
         builtColorful = wantColorful
         builtLandscape = wantLandscape
+        builtEngineMode = wantEngine
+        builtShortcutsHash = wantShortcutsHash
         currentMode = wantMode
         keyboardTargetOpen = wantQwerty
         keyboardProgress = if (wantQwerty) 1f else 0f
@@ -194,7 +241,14 @@ class GlossyRemoteOverlay(
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        val container = FrameLayout(ctx).apply {
+        val container = object : FrameLayout(ctx) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN || ev.actionMasked == MotionEvent.ACTION_MOVE) {
+                    pokeIdleTimer()
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+        }.apply {
             clipChildren = false
             clipToPadding = false
         }
@@ -225,36 +279,45 @@ class GlossyRemoteOverlay(
             val drawer = keyboardDrawerView
             drawer?.visibility = View.GONE
 
-            val wSpec = View.MeasureSpec.makeMeasureSpec(dpI(BASE_SHELL_W_DP), View.MeasureSpec.EXACTLY)
+            baseWidthPx = dpI(BASE_SHELL_W_DP)
+            sideKbWidthPx = if (wantLandscape) dpI(238) else 0
+
+            val wSpec = View.MeasureSpec.makeMeasureSpec(baseWidthPx, View.MeasureSpec.EXACTLY)
             val hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
             builtShell.measure(wSpec, hSpec)
-            baseWidthPx = dpI(BASE_SHELL_W_DP)
             baseClosedHeightPx = builtShell.measuredHeight.coerceAtLeast(1)
 
             if (drawer != null) {
-                val innerW = baseWidthPx - dpI(SHELL_PAD_H_DP * 2)
-                drawer.visibility = View.VISIBLE
-                drawer.measure(
-                    View.MeasureSpec.makeMeasureSpec(innerW, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-                )
-                keyboardFullHeightPx = drawer.measuredHeight
+                if (wantLandscape) {
+                    keyboardFullHeightPx = 0
+                    drawer.visibility = if (wantQwerty) View.VISIBLE else View.GONE
+                    drawer.alpha = keyboardProgress
+                    drawer.layoutParams = (drawer.layoutParams as LinearLayout.LayoutParams).apply {
+                        width = if (wantQwerty) sideKbWidthPx else 0
+                        height = LinearLayout.LayoutParams.MATCH_PARENT
+                    }
+                } else {
+                    val innerW = baseWidthPx - dpI(SHELL_PAD_H_DP * 2)
+                    drawer.visibility = View.VISIBLE
+                    drawer.measure(
+                        View.MeasureSpec.makeMeasureSpec(innerW, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                    )
+                    keyboardFullHeightPx = drawer.measuredHeight
+                    drawer.visibility = if (wantQwerty) View.VISIBLE else View.GONE
+                    drawer.alpha = keyboardProgress
+                    drawer.layoutParams = (drawer.layoutParams as LinearLayout.LayoutParams).apply {
+                        height = if (wantQwerty) keyboardFullHeightPx else 0
+                    }
+                }
             } else {
                 keyboardFullHeightPx = 0
             }
-
-            // Sync initial keyboard drawer visual state
-            drawer?.let { d ->
-                d.visibility = if (wantQwerty) View.VISIBLE else View.GONE
-                d.alpha = keyboardProgress
-                d.layoutParams = (d.layoutParams as LinearLayout.LayoutParams).apply {
-                    height = if (wantQwerty) keyboardFullHeightPx else 0
-                }
-            }
             updateKeyboardToggleVisual(wantQwerty)
 
+            val initUnscaledW = currentUnscaledWidth()
             val initUnscaledH = currentUnscaledHeight()
-            currentScale = wantScale.coerceAtMost(maxFitScale(baseWidthPx, initUnscaledH))
+            currentScale = wantScale.coerceAtMost(maxFitScale(initUnscaledW, initUnscaledH))
 
             builtShell.pivotX = 0f
             builtShell.pivotY = 0f
@@ -264,11 +327,11 @@ class GlossyRemoteOverlay(
 
             container.addView(
                 builtShell,
-                FrameLayout.LayoutParams(baseWidthPx, initUnscaledH, Gravity.TOP or Gravity.START)
+                FrameLayout.LayoutParams(initUnscaledW, initUnscaledH, Gravity.TOP or Gravity.START)
             )
 
             lp = WindowManager.LayoutParams(
-                ceil(baseWidthPx * currentScale).toInt(),
+                ceil(initUnscaledW * currentScale).toInt(),
                 ceil(initUnscaledH * currentScale).toInt(),
                 overlayType,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
@@ -287,14 +350,31 @@ class GlossyRemoteOverlay(
         try {
             wm.addView(container, lp)
             if (wantCollapsed) {
+                shell.alpha = 0f
+                shell.scaleX = 0.86f
+                shell.scaleY = 0.86f
+                shell.animate()
+                    .alpha(activeViewAlpha())
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(190L)
+                    .setInterpolator(OvershootInterpolator(1.2f))
+                    .start()
                 container.post { clampOverlayToScreen() }
             } else {
                 shell.alpha = 0f
+                val targetS = currentScale
+                shell.scaleX = targetS * 0.90f
+                shell.scaleY = targetS * 0.90f
                 shell.animate()
-                    .alpha(prefs.overlayOpacity.coerceIn(35, 100) / 100f)
-                    .setDuration(150L)
+                    .alpha(activeViewAlpha())
+                    .scaleX(targetS)
+                    .scaleY(targetS)
+                    .setDuration(210L)
+                    .setInterpolator(OvershootInterpolator(0.9f))
                     .start()
             }
+            pokeIdleTimer()
         } catch (_: Exception) {
             rootView = null
             shellView = null
@@ -303,16 +383,19 @@ class GlossyRemoteOverlay(
     }
 
     fun hide() {
+        handler.removeCallbacks(idleDimRunnable)
         scaleAnimator?.cancel()
         scaleAnimator = null
         keyboardAnimator?.cancel()
         keyboardAnimator = null
+        snapAnimator?.cancel()
+        snapAnimator = null
         isResizing = false
+        isDragging = false
 
         engineBadgeView = null
         devicePillView = null
         modeChipView = null
-        padSlotView = null
         dpadView = null
         swipePadView = null
         keyboardToggleBtn = null
@@ -354,12 +437,56 @@ class GlossyRemoteOverlay(
         }
     }
 
+    private fun snapToNearestEdgeIfClose() {
+        val rv = rootView ?: return
+        val lp = params ?: return
+        val dm = ctx.resources.displayMetrics
+        val winW = if (lp.width > 0) lp.width else rv.width
+        val maxX = (dm.widthPixels - winW).coerceAtLeast(0)
+        val threshold = dpI(EDGE_SNAP_THRESHOLD_DP)
+        val margin = dpI(EDGE_SNAP_MARGIN_DP).coerceAtMost(maxX)
+
+        val targetX = when {
+            lp.x <= threshold -> margin
+            lp.x >= maxX - threshold -> (maxX - margin).coerceAtLeast(0)
+            else -> {
+                clampOverlayToScreen()
+                prefs.overlayX = lp.x
+                prefs.overlayY = lp.y
+                return
+            }
+        }
+
+        snapAnimator?.cancel()
+        val startX = lp.x
+        snapAnimator = ValueAnimator.ofInt(startX, targetX).apply {
+            duration = 190L
+            interpolator = DecelerateInterpolator(1.7f)
+            addUpdateListener { anim ->
+                lp.x = anim.animatedValue as Int
+                clampLayoutParams(lp)
+                try {
+                    wm.updateViewLayout(rv, lp)
+                } catch (_: Exception) {
+                }
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    prefs.overlayX = lp.x
+                    prefs.overlayY = lp.y
+                }
+            })
+            start()
+        }
+    }
+
     private fun applyTransform(scale: Float, unscaledH: Int, clampPos: Boolean) {
         val rv = rootView ?: return
         val shell = shellView ?: return
         val lp = params ?: return
 
-        val safeScale = scale.coerceIn(MIN_SCALE, maxFitScale(baseWidthPx, unscaledH))
+        val unscaledW = currentUnscaledWidth()
+        val safeScale = scale.coerceIn(MIN_SCALE, maxFitScale(unscaledW, unscaledH))
         currentScale = safeScale
 
         shell.pivotX = 0f
@@ -368,16 +495,14 @@ class GlossyRemoteOverlay(
         shell.scaleY = safeScale
 
         val slp = shell.layoutParams as? FrameLayout.LayoutParams
-        if (slp != null && (slp.width != baseWidthPx || slp.height != unscaledH)) {
-            slp.width = baseWidthPx
+        if (slp != null && (slp.width != unscaledW || slp.height != unscaledH)) {
+            slp.width = unscaledW
             slp.height = unscaledH
             shell.layoutParams = slp
         }
 
-        val newW = ceil(baseWidthPx * safeScale).toInt().coerceAtLeast(dpI(80))
-        val newH = ceil(unscaledH * safeScale).toInt().coerceAtLeast(dpI(100))
-        lp.width = newW
-        lp.height = newH
+        lp.width = ceil(unscaledW * safeScale).toInt().coerceAtLeast(dpI(80))
+        lp.height = ceil(unscaledH * safeScale).toInt().coerceAtLeast(dpI(100))
         if (clampPos) clampLayoutParams(lp)
 
         try {
@@ -388,8 +513,9 @@ class GlossyRemoteOverlay(
 
     private fun animateScaleTo(targetRaw: Float) {
         scaleAnimator?.cancel()
+        val unscaledW = currentUnscaledWidth()
         val unscaledH = currentUnscaledHeight()
-        val target = targetRaw.coerceIn(MIN_SCALE, maxFitScale(baseWidthPx, unscaledH))
+        val target = targetRaw.coerceIn(MIN_SCALE, maxFitScale(unscaledW, unscaledH))
         val start = currentScale
         if (abs(target - start) < 0.005f) {
             applyTransform(target, unscaledH, clampPos = true)
@@ -397,8 +523,8 @@ class GlossyRemoteOverlay(
             return
         }
         scaleAnimator = ValueAnimator.ofFloat(start, target).apply {
-            duration = 190L
-            interpolator = DecelerateInterpolator(1.6f)
+            duration = 210L
+            interpolator = OvershootInterpolator(0.85f)
             addUpdateListener { anim ->
                 val v = anim.animatedValue as Float
                 applyTransform(v, currentUnscaledHeight(), clampPos = true)
@@ -423,42 +549,46 @@ class GlossyRemoteOverlay(
             drawer.alpha = end
             drawer.translationY = 0f
             drawer.layoutParams = (drawer.layoutParams as LinearLayout.LayoutParams).apply {
-                height = (keyboardFullHeightPx * end).toInt()
+                if (builtLandscape) width = (sideKbWidthPx * end).toInt()
+                else height = (keyboardFullHeightPx * end).toInt()
             }
+            val newW = currentUnscaledWidth()
             val newH = currentUnscaledHeight()
-            val targetScale = prefs.overlayScale.coerceIn(MIN_SCALE, maxFitScale(baseWidthPx, newH))
-            applyTransform(targetScale, newH, clampPos = true)
+            applyTransform(prefs.overlayScale.coerceIn(MIN_SCALE, maxFitScale(newW, newH)), newH, clampPos = true)
             updateResizeLabel(currentScale, resizing = false)
             return
         }
 
         drawer.visibility = View.VISIBLE
         val startScale = currentScale
-        val endUnscaledH = (baseClosedHeightPx + keyboardFullHeightPx * end).toInt()
-        val endScale = prefs.overlayScale.coerceIn(MIN_SCALE, maxFitScale(baseWidthPx, endUnscaledH))
+        val endUnscaledW = if (builtLandscape) (baseWidthPx + sideKbWidthPx * end).toInt() else baseWidthPx
+        val endUnscaledH = if (builtLandscape) baseClosedHeightPx else (baseClosedHeightPx + keyboardFullHeightPx * end).toInt()
+        val endScale = prefs.overlayScale.coerceIn(MIN_SCALE, maxFitScale(endUnscaledW, endUnscaledH))
 
         keyboardAnimator = ValueAnimator.ofFloat(start, end).apply {
-            duration = 210L
-            interpolator = DecelerateInterpolator(1.7f)
+            duration = if (open) 240L else 190L
+            interpolator = if (open) OvershootInterpolator(0.65f) else DecelerateInterpolator(1.6f)
             addUpdateListener { anim ->
-                val p = anim.animatedValue as Float
-                keyboardProgress = p
-                drawer.alpha = p
-                drawer.translationY = -dp(6f) * (1f - p)
+                val p = (anim.animatedValue as Float).coerceIn(0f, 1.03f)
+                keyboardProgress = p.coerceIn(0f, 1f)
+                drawer.alpha = p.coerceIn(0f, 1f)
                 val dlp = drawer.layoutParams as LinearLayout.LayoutParams
-                dlp.height = (keyboardFullHeightPx * p).toInt()
+                if (builtLandscape) {
+                    dlp.width = (sideKbWidthPx * keyboardProgress).toInt().coerceAtLeast(0)
+                } else {
+                    drawer.translationY = -dp(6f) * (1f - keyboardProgress)
+                    dlp.height = (keyboardFullHeightPx * p).toInt().coerceAtLeast(0)
+                }
                 drawer.layoutParams = dlp
 
-                val frac = if (abs(end - start) > 0.001f) (p - start) / (end - start) else 1f
+                val frac = if (abs(end - start) > 0.001f) ((p - start) / (end - start)).coerceIn(0f, 1f) else 1f
                 val interpScale = startScale + (endScale - startScale) * frac
                 applyTransform(interpScale, currentUnscaledHeight(), clampPos = true)
                 updateResizeLabel(currentScale, resizing = false)
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
-                    if (!keyboardTargetOpen) {
-                        drawer.visibility = View.GONE
-                    }
+                    if (!keyboardTargetOpen) drawer.visibility = View.GONE
                     drawer.translationY = 0f
                     clampOverlayToScreen()
                 }
@@ -475,42 +605,40 @@ class GlossyRemoteOverlay(
         val hideView = if (isGesture) dpadView else swipePadView
         hideView?.animate()?.cancel()
         showView?.animate()?.cancel()
-        hideView?.animate()?.alpha(0f)?.setDuration(110L)?.withEndAction {
+        hideView?.animate()?.alpha(0f)?.scaleX(0.92f)?.scaleY(0.92f)?.setDuration(110L)?.withEndAction {
             hideView.visibility = View.GONE
         }?.start()
         showView?.apply {
             alpha = 0f
-            scaleX = 0.94f
-            scaleY = 0.94f
+            scaleX = 0.90f
+            scaleY = 0.90f
             visibility = View.VISIBLE
-            animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160L).start()
+            animate().alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(190L)
+                .setInterpolator(OvershootInterpolator(1.1f))
+                .start()
         }
     }
 
     private fun updateKeyboardToggleVisual(isOpen: Boolean) {
         val btn = keyboardToggleBtn ?: return
+        val accent = modeAccentColor()
         val isColorful = prefs.isColorfulTheme
         btn.text = if (isOpen) "▾  Hide Keyboard" else "⌨  Open Keyboard"
         btn.setTextColor(Color.WHITE)
         btn.background = makeSelectableRoundedBg(
             normalTop = when {
-                isOpen && isColorful -> Color.rgb(0, 172, 212)
-                isOpen -> Color.rgb(44, 118, 224)
-                isColorful -> Color.rgb(44, 52, 98)
+                isOpen -> brighten(accent, 0.72f)
+                isColorful -> Color.rgb(42, 50, 96)
                 else -> Color.rgb(36, 44, 66)
             },
             normalBot = when {
-                isOpen && isColorful -> Color.rgb(109, 40, 217)
-                isOpen -> Color.rgb(28, 78, 175)
-                isColorful -> Color.rgb(22, 28, 58)
+                isOpen -> brighten(accent, 0.42f)
+                isColorful -> Color.rgb(22, 28, 56)
                 else -> Color.rgb(20, 26, 42)
             },
-            strokeColor = when {
-                isOpen && isColorful -> Color.rgb(125, 249, 255)
-                isOpen -> Color.rgb(147, 197, 253)
-                isColorful -> Color.argb(160, 120, 190, 255)
-                else -> Color.argb(120, 148, 163, 184)
-            },
+            strokeColor = if (isOpen) Color.argb(230, 255, 255, 255)
+            else Color.argb(165, Color.red(accent), Color.green(accent), Color.blue(accent)),
             cornerDp = 10f
         )
     }
@@ -519,23 +647,19 @@ class GlossyRemoteOverlay(
         resizeLabelView?.let { label ->
             val pct = (scale * 100).toInt()
             label.text = "$pct%"
-            label.setTextColor(
-                if (resizing) Color.rgb(0, 242, 254) else Color.argb(155, 190, 212, 240)
-            )
+            label.setTextColor(if (resizing) modeAccentColor() else Color.argb(155, 190, 212, 240))
         }
     }
 
     private fun dispatchActionWithFeedback(view: View, action: RemoteAction) {
-        if (prefs.hapticFeedback) {
-            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-        }
+        pokeIdleTimer()
+        if (prefs.hapticFeedback) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         onAction(action)
     }
 
     private fun dispatchTextWithFeedback(view: View, text: String) {
-        if (prefs.hapticFeedback) {
-            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-        }
+        pokeIdleTimer()
+        if (prefs.hapticFeedback) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         onTextInput(text)
     }
 
@@ -544,32 +668,30 @@ class GlossyRemoteOverlay(
         val pill = rootView?.getChildAt(0) as? TextView ?: return
         val info = getConnectionSummary()
         pill.text = if (info.isActive) "📺 ${info.shortPill}" else "📺 TV Remote"
-        pill.alpha = prefs.overlayOpacity.coerceIn(35, 100) / 100f
-        (pill.background as? GradientDrawable)?.setStroke(
-            dpI(2),
-            if (info.isActive) Color.rgb(74, 240, 162) else Color.rgb(92, 215, 255)
-        )
+        pill.alpha = activeViewAlpha()
+        (pill.background as? GradientDrawable)?.setStroke(dpI(2), modeAccentColor())
     }
 
     private fun buildCollapsedPill(): View {
         val info = getConnectionSummary()
+        val accent = modeAccentColor()
         val pill = TextView(ctx).apply {
             text = if (info.isActive) "📺 ${info.shortPill}" else "📺 TV Remote"
-            applyFixedSp(this, 12f)
+            applyFixedDp(this, 12f)
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             maxWidth = dpI(164)
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
-            alpha = prefs.overlayOpacity.coerceIn(35, 100) / 100f
+            alpha = activeViewAlpha()
             setPadding(dpI(14), dpI(10), dpI(14), dpI(10))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.rgb(34, 58, 148), Color.rgb(16, 22, 52))
+                intArrayOf(Color.rgb(30, 42, 92), Color.rgb(14, 20, 46))
             ).apply {
                 cornerRadius = dp(22f)
-                setStroke(dpI(2), if (info.isActive) Color.rgb(74, 240, 162) else Color.rgb(92, 215, 255))
+                setStroke(dpI(2), if (info.isActive) accent else Color.argb(175, Color.red(accent), Color.green(accent), Color.blue(accent)))
             }
         }
         attachDragOrClickListener(pill, onClick = { onToggleCollapse() })
@@ -579,9 +701,22 @@ class GlossyRemoteOverlay(
     // ==================== FULL MODERN REMOTE SHELL ====================
     private fun buildRemoteShell(): LinearLayout {
         val isColorful = prefs.isColorfulTheme
+        val accent = modeAccentColor()
         val shell = createGlassShellContainer()
+        val remoteCol: LinearLayout
+        if (builtLandscape) {
+            shell.orientation = LinearLayout.HORIZONTAL
+            shell.gravity = Gravity.CENTER_VERTICAL
+            remoteCol = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            shell.addView(remoteCol, LinearLayout.LayoutParams(dpI(BASE_SHELL_W_DP - SHELL_PAD_H_DP * 2), -2))
+        } else {
+            remoteCol = shell
+        }
 
-        // 1. COMPACT TOP HEADER BAR (Drag handle + Mode badge + Live status + Pad/—/✕)
+        // 1. COMPACT TOP HEADER BAR
         val header = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -590,14 +725,14 @@ class GlossyRemoteOverlay(
 
         val grip = TextView(ctx).apply {
             text = "⋮⋮"
-            applyFixedSp(this, 11f)
+            applyFixedDp(this, 11f)
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.argb(175, 195, 220, 255))
             setPadding(dpI(2), 0, dpI(4), 0)
         }
 
         val badge = TextView(ctx).apply {
-            applyFixedSp(this, 7.5f)
+            applyFixedDp(this, 7.5f)
             typeface = Typeface.DEFAULT_BOLD
             isSingleLine = true
             setPadding(dpI(5), dpI(2), dpI(5), dpI(2))
@@ -606,7 +741,7 @@ class GlossyRemoteOverlay(
         engineBadgeView = badge
 
         val devicePill = TextView(ctx).apply {
-            applyFixedSp(this, 8f)
+            applyFixedDp(this, 8f)
             typeface = Typeface.DEFAULT_BOLD
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
@@ -633,26 +768,23 @@ class GlossyRemoteOverlay(
         header.addView(closeChip, LinearLayout.LayoutParams(dpI(22), dpI(22)))
 
         attachDragListener(header)
-        shell.addView(header, LinearLayout.LayoutParams(-1, -2))
+        remoteCol.addView(header, LinearLayout.LayoutParams(-1, -2))
 
-        // Subtle header divider
-        shell.addView(View(ctx).apply {
-            setBackgroundColor(Color.argb(40, 180, 210, 255))
+        remoteCol.addView(View(ctx).apply {
+            setBackgroundColor(Color.argb(44, Color.red(accent), Color.green(accent), Color.blue(accent)))
         }, LinearLayout.LayoutParams(-1, 1).apply { bottomMargin = dpI(6) })
 
-        // 2. POWER • INPUT • SETTINGS BAR (Clean & symmetrical — NO Keys button up top!)
+        // 2. POWER (crisp vector icon!) • INPUT • SETTINGS (crisp vector icon!)
         val topBtnRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val powerBtn = makeIconPill(
-            label = "⏻",
-            textSp = 12f,
+        val powerBtn = makeVectorCircleBtn(
+            icon = PowerIconDrawable(Color.WHITE, dp(1.5f)),
             topCol = if (isColorful) Color.rgb(225, 29, 72) else Color.rgb(175, 38, 56),
             botCol = if (isColorful) Color.rgb(136, 19, 55) else Color.rgb(108, 22, 34),
-            strokeCol = Color.argb(180, 255, 160, 180),
-            cornerDp = 14f
+            strokeCol = Color.argb(180, 255, 160, 180)
         ) { dispatchActionWithFeedback(it, RemoteAction.POWER) }
 
         val inputBtn = makeIconPill(
@@ -664,13 +796,11 @@ class GlossyRemoteOverlay(
             cornerDp = 14f
         ) { dispatchActionWithFeedback(it, RemoteAction.INPUT) }
 
-        val settingsBtn = makeIconPill(
-            label = "⚙",
-            textSp = 12f,
+        val settingsBtn = makeVectorCircleBtn(
+            icon = GearIconDrawable(Color.WHITE, dp(1.4f)),
             topCol = if (isColorful) Color.rgb(44, 54, 96) else Color.rgb(40, 48, 70),
             botCol = if (isColorful) Color.rgb(22, 28, 56) else Color.rgb(22, 28, 42),
-            strokeCol = Color.argb(135, 148, 197, 253),
-            cornerDp = 14f
+            strokeCol = Color.argb(135, 148, 197, 253)
         ) { dispatchActionWithFeedback(it, RemoteAction.SETTINGS) }
 
         topBtnRow.addView(powerBtn, LinearLayout.LayoutParams(dpI(30), dpI(28)))
@@ -678,25 +808,27 @@ class GlossyRemoteOverlay(
         topBtnRow.addView(inputBtn, LinearLayout.LayoutParams(dpI(64), dpI(26)))
         topBtnRow.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
         topBtnRow.addView(settingsBtn, LinearLayout.LayoutParams(dpI(30), dpI(28)))
-        shell.addView(topBtnRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpI(8) })
+        remoteCol.addView(topBtnRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpI(6) })
 
-        // 3. CIRCULAR MODERN D-PAD RING <-> SWIPE TRACKPAD (Smooth in-place swap!)
-        val padSize = dpI(124)
+        // 2B. QUICK-LAUNCH STREAMING SHORTCUTS ROW (Tap to launch, long-press or + to map/add!)
+        remoteCol.addView(buildShortcutsStrip(), LinearLayout.LayoutParams(-1, dpI(24)).apply { bottomMargin = dpI(6) })
+
+        // 3. CIRCULAR D-PAD RING <-> SWIPE TRACKPAD
+        val padSize = dpI(116)
         val padSlot = FrameLayout(ctx)
         val dpad = CircularDpadView(ctx).apply {
             visibility = if (currentMode == RemotePrefs.MODE_GESTURE) View.GONE else View.VISIBLE
         }
-        val swipePad = buildSwipeTrackpad().apply {
+        val swipePad = SwipeTrackpadView(ctx).apply {
             visibility = if (currentMode == RemotePrefs.MODE_GESTURE) View.VISIBLE else View.GONE
         }
         padSlot.addView(dpad, FrameLayout.LayoutParams(padSize, padSize, Gravity.CENTER))
         padSlot.addView(swipePad, FrameLayout.LayoutParams(padSize, padSize, Gravity.CENTER))
-        padSlotView = padSlot
         dpadView = dpad
         swipePadView = swipePad
-        shell.addView(padSlot, LinearLayout.LayoutParams(-1, padSize).apply { bottomMargin = dpI(8) })
+        remoteCol.addView(padSlot, LinearLayout.LayoutParams(-1, padSize).apply { bottomMargin = dpI(6) })
 
-        // 4. NAV TRIO: Back • Home • Menu
+        // 4. NAV TRIO
         val navRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -712,38 +844,52 @@ class GlossyRemoteOverlay(
         val menuBtn = makeNavPill("☰", if (isColorful) Color.rgb(244, 114, 182) else Color.WHITE) {
             dispatchActionWithFeedback(it, RemoteAction.MENU)
         }
-        navRow.addView(backBtn, LinearLayout.LayoutParams(0, dpI(30), 1f).apply { rightMargin = navGap })
-        navRow.addView(homeBtn, LinearLayout.LayoutParams(0, dpI(30), 1f).apply { rightMargin = navGap })
-        navRow.addView(menuBtn, LinearLayout.LayoutParams(0, dpI(30), 1f))
-        shell.addView(navRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpI(8) })
+        navRow.addView(backBtn, LinearLayout.LayoutParams(0, dpI(28), 1f).apply { rightMargin = navGap })
+        navRow.addView(homeBtn, LinearLayout.LayoutParams(0, dpI(28), 1f).apply { rightMargin = navGap })
+        navRow.addView(menuBtn, LinearLayout.LayoutParams(0, dpI(28), 1f))
+        remoteCol.addView(navRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpI(6) })
 
-        // 5. COMPACT MEDIA & DUAL ROCKERS: [ VOL ]  [ 🔇 / ⏯ ]  [ CH ]
-        val mediaRow = buildCompactMediaRow()
-        shell.addView(mediaRow, LinearLayout.LayoutParams(-1, dpI(66)).apply { bottomMargin = dpI(8) })
+        // 5. COMPACT MEDIA & DUAL ROCKERS
+        remoteCol.addView(buildCompactMediaRow(), LinearLayout.LayoutParams(-1, dpI(60)).apply { bottomMargin = dpI(7) })
 
         // 6. OPEN KEYBOARD BUTTON (Directly below ⏯ row!)
         val kbBtn = TextView(ctx).apply {
-            applyFixedSp(this, 10f)
+            applyFixedDp(this, 10f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             isSingleLine = true
             setOnClickListener {
-                if (prefs.hapticFeedback) {
-                    it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                }
+                pokeIdleTimer()
+                if (prefs.hapticFeedback) it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                 onToggleQwerty()
             }
         }
+        attachPressBounce(kbBtn)
         keyboardToggleBtn = kbBtn
         updateKeyboardToggleVisual(keyboardTargetOpen)
-        shell.addView(kbBtn, LinearLayout.LayoutParams(-1, dpI(32)))
+        remoteCol.addView(kbBtn, LinearLayout.LayoutParams(-1, dpI(32)))
 
-        // 7. SMOOTH EXPANDABLE QWERTY KEYBOARD DRAWER (Below "Open Keyboard")
+        // 7. SMOOTH EXPANDABLE QWERTY KEYBOARD DRAWER (Below in Portrait, Side-by-Side right in Landscape!)
         val kbDrawer = buildKeyboardDrawer()
-        keyboardDrawerView = kbDrawer
-        shell.addView(kbDrawer, LinearLayout.LayoutParams(-1, -2))
+        if (builtLandscape) {
+            val sideWrap = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                clipChildren = true
+                clipToPadding = true
+                addView(View(ctx).apply {
+                    setBackgroundColor(Color.argb(65, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                }, LinearLayout.LayoutParams(1, -1).apply { leftMargin = dpI(8); rightMargin = dpI(8) })
+                addView(kbDrawer, LinearLayout.LayoutParams(0, -2, 1f))
+            }
+            keyboardDrawerView = sideWrap
+            shell.addView(sideWrap, LinearLayout.LayoutParams(0, -1))
+        } else {
+            keyboardDrawerView = kbDrawer
+            remoteCol.addView(kbDrawer, LinearLayout.LayoutParams(-1, -2))
+        }
 
-        // 8. CLEAN SLIM FOOTER: Scale % + Resize Handle (◢) — never overlaps buttons!
+        // 8. CLEAN SLIM FOOTER
         val footer = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -751,7 +897,7 @@ class GlossyRemoteOverlay(
         }
         val resizeInfo = TextView(ctx).apply {
             text = "${(currentScale * 100).toInt()}%"
-            applyFixedSp(this, 8.5f)
+            applyFixedDp(this, 8.5f)
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.argb(155, 190, 212, 240))
         }
@@ -759,29 +905,74 @@ class GlossyRemoteOverlay(
 
         val resizeHandle = TextView(ctx).apply {
             text = "◢"
-            applyFixedSp(this, 13f)
+            applyFixedDp(this, 13f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            setTextColor(if (isColorful) Color.rgb(0, 242, 254) else Color.rgb(148, 197, 253))
+            setTextColor(accent)
             setPadding(dpI(18), dpI(2), dpI(2), dpI(2))
         }
         attachResizeListener(resizeHandle, resizeInfo)
 
         footer.addView(resizeInfo, LinearLayout.LayoutParams(0, -2, 1f))
         footer.addView(resizeHandle, LinearLayout.LayoutParams(-2, dpI(20)))
-        shell.addView(footer, LinearLayout.LayoutParams(-1, -2))
+        remoteCol.addView(footer, LinearLayout.LayoutParams(-1, -2))
 
         return shell
     }
 
     private fun createGlassShellContainer(): LinearLayout {
         val isColorful = prefs.isColorfulTheme
+        val accent = modeAccentColor()
+        var pinchStartScale = 1f
+
+        val pinchDetector = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                scaleAnimator?.cancel()
+                pinchStartScale = currentScale
+                isResizing = true
+                shellView?.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                return true
+            }
+
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val unscaledW = currentUnscaledWidth()
+                val unscaledH = currentUnscaledHeight()
+                val next = (pinchStartScale * detector.scaleFactor).coerceIn(MIN_SCALE, maxFitScale(unscaledW, unscaledH))
+                applyTransform(next, unscaledH, clampPos = true)
+                updateResizeLabel(currentScale, resizing = true)
+                return true
+            }
+
+            override fun onScaleEnd(detector: ScaleGestureDetector) {
+                isResizing = false
+                shellView?.setLayerType(View.LAYER_TYPE_NONE, null)
+                prefs.setOverlayScaleSilent(currentScale)
+                updateResizeLabel(currentScale, resizing = false)
+            }
+        })
+
         return object : LinearLayout(ctx) {
             private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
             private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG)
             private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
             private val rect = RectF()
             private val sheenRect = RectF()
+
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+                if (ev.pointerCount >= 2) {
+                    pinchDetector.onTouchEvent(ev)
+                    return true
+                }
+                return super.onInterceptTouchEvent(ev)
+            }
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                if (event.pointerCount >= 2 || isResizing) {
+                    pinchDetector.onTouchEvent(event)
+                    return true
+                }
+                return super.onTouchEvent(event)
+            }
 
             override fun onDraw(canvas: Canvas) {
                 val w = width.toFloat()
@@ -794,17 +985,17 @@ class GlossyRemoteOverlay(
                 rect.set(half, half, w - half, h - half)
                 fillPaint.shader = LinearGradient(
                     0f, 0f, w * 0.45f, h,
-                    if (isColorful) intArrayOf(Color.rgb(22, 20, 52), Color.rgb(13, 18, 42), Color.rgb(8, 11, 26))
-                    else intArrayOf(Color.rgb(26, 32, 48), Color.rgb(14, 18, 30)),
+                    if (isColorful) intArrayOf(Color.rgb(20, 20, 48), Color.rgb(12, 16, 38), Color.rgb(7, 10, 24))
+                    else intArrayOf(Color.rgb(24, 30, 46), Color.rgb(12, 16, 28)),
                     if (isColorful) floatArrayOf(0f, 0.52f, 1f) else null,
                     Shader.TileMode.CLAMP
                 )
                 canvas.drawRoundRect(rect, r, r, fillPaint)
 
-                sheenRect.set(stroke, stroke, w - stroke, h * 0.22f)
+                sheenRect.set(stroke, stroke, w - stroke, h * 0.20f)
                 sheenPaint.shader = LinearGradient(
-                    0f, 0f, 0f, h * 0.22f,
-                    intArrayOf(Color.argb(42, 255, 255, 255), Color.TRANSPARENT),
+                    0f, 0f, 0f, h * 0.20f,
+                    intArrayOf(Color.argb(38, 255, 255, 255), Color.TRANSPARENT),
                     null, Shader.TileMode.CLAMP
                 )
                 canvas.drawRoundRect(sheenRect, r, r, sheenPaint)
@@ -812,15 +1003,10 @@ class GlossyRemoteOverlay(
                 rimPaint.strokeWidth = stroke
                 rimPaint.shader = LinearGradient(
                     0f, 0f, w, h,
-                    if (isColorful) intArrayOf(
-                        Color.argb(220, 0, 232, 255),
-                        Color.argb(190, 168, 85, 247),
-                        Color.argb(190, 244, 63, 94),
-                        Color.argb(220, 0, 232, 255)
-                    ) else intArrayOf(
-                        Color.argb(200, 185, 210, 240),
-                        Color.argb(120, 92, 145, 210),
-                        Color.argb(180, 148, 163, 184)
+                    intArrayOf(
+                        Color.argb(225, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                        Color.argb(105, 168, 195, 240),
+                        Color.argb(190, Color.red(accent), Color.green(accent), Color.blue(accent))
                     ),
                     null, Shader.TileMode.CLAMP
                 )
@@ -831,8 +1017,81 @@ class GlossyRemoteOverlay(
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setWillNotDraw(false)
-            alpha = prefs.overlayOpacity.coerceIn(35, 100) / 100f
+            alpha = activeViewAlpha()
             setPadding(dpI(SHELL_PAD_H_DP), dpI(SHELL_PAD_V_DP), dpI(SHELL_PAD_H_DP), dpI(SHELL_PAD_V_DP))
+        }
+    }
+
+    // ==================== QUICK-LAUNCH STREAMING SHORTCUTS ====================
+    private fun buildShortcutsStrip(): View {
+        val shortcuts = prefs.quickShortcuts
+        val accent = modeAccentColor()
+        val inner = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val addCompactButton = { s: QuickShortcut, idx: Int, useWeight: Boolean ->
+            val pill = TextView(ctx).apply {
+                text = if (shortcuts.size <= 4) QuickShortcuts.displayPillText(s) else s.shortBadge
+                applyFixedDp(this, if (text.length <= 2) 8.5f else 7.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dpI(4), 0, dpI(4), 0)
+                background = QuickShortcuts.makeShortcutDrawable(s.color, dp(8f), dpI(1))
+                setOnClickListener {
+                    pokeIdleTimer()
+                    if (prefs.hapticFeedback) it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    onLaunchShortcut(s)
+                }
+                setOnLongClickListener {
+                    pokeIdleTimer()
+                    if (prefs.hapticFeedback) it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    onManageShortcut(idx)
+                    true
+                }
+            }
+            attachPressBounce(pill, downScale = 0.92f)
+            val lp = if (useWeight) {
+                LinearLayout.LayoutParams(0, -1, 1f).apply { rightMargin = dpI(4) }
+            } else {
+                LinearLayout.LayoutParams(dpI(42), -1).apply { rightMargin = dpI(4) }
+            }
+            inner.addView(pill, lp)
+        }
+
+        val useWeight = shortcuts.size <= 4
+        shortcuts.forEachIndexed { idx, s -> addCompactButton(s, idx, useWeight) }
+
+        val editChip = TextView(ctx).apply {
+            text = if (shortcuts.size < QuickShortcuts.MAX_SHORTCUTS) "+" else "✎"
+            applyFixedDp(this, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(accent)
+            gravity = Gravity.CENTER
+            background = makeSelectableRoundedBg(
+                normalTop = Color.argb(85, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                normalBot = Color.argb(38, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                strokeColor = Color.argb(145, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                cornerDp = 8f
+            )
+            setOnClickListener {
+                pokeIdleTimer()
+                if (prefs.hapticFeedback) it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                onManageShortcut(null)
+            }
+        }
+        attachPressBounce(editChip, downScale = 0.92f)
+        inner.addView(editChip, LinearLayout.LayoutParams(dpI(24), -1))
+
+        if (useWeight) return inner
+        return HorizontalScrollView(ctx).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(inner, FrameLayout.LayoutParams(-2, -1))
         }
     }
 
@@ -928,7 +1187,7 @@ class GlossyRemoteOverlay(
 
         val topBtn = TextView(ctx).apply {
             text = topLabel
-            applyFixedSp(this, if (topLabel.length > 1) 9f else 13f)
+            applyFixedDp(this, if (topLabel.length > 1) 9f else 13f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
@@ -937,7 +1196,7 @@ class GlossyRemoteOverlay(
 
         val midTv = TextView(ctx).apply {
             text = midLabel
-            applyFixedSp(this, 7.5f)
+            applyFixedDp(this, 7.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(midTextCol)
@@ -946,7 +1205,7 @@ class GlossyRemoteOverlay(
 
         val botBtn = TextView(ctx).apply {
             text = botLabel
-            applyFixedSp(this, if (botLabel.length > 1) 9f else 13f)
+            applyFixedDp(this, if (botLabel.length > 1) 9f else 13f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
@@ -961,6 +1220,7 @@ class GlossyRemoteOverlay(
 
     // ==================== COMPACT WEIGHTED KEYBOARD DRAWER ====================
     private fun buildKeyboardDrawer(): LinearLayout {
+        val accent = modeAccentColor()
         val container = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -970,7 +1230,7 @@ class GlossyRemoteOverlay(
         }
 
         container.addView(View(ctx).apply {
-            setBackgroundColor(Color.argb(65, 110, 195, 255))
+            setBackgroundColor(Color.argb(65, Color.red(accent), Color.green(accent), Color.blue(accent)))
         }, LinearLayout.LayoutParams(-1, 1).apply { bottomMargin = dpI(6) })
 
         val keyH = dpI(26)
@@ -982,30 +1242,24 @@ class GlossyRemoteOverlay(
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            if (sideSpacerWeight > 0f) {
-                row.addView(View(ctx), LinearLayout.LayoutParams(0, 1, sideSpacerWeight))
-            }
+            if (sideSpacerWeight > 0f) row.addView(View(ctx), LinearLayout.LayoutParams(0, 1, sideSpacerWeight))
             keys.forEachIndexed { idx, label ->
                 val isDel = label == "⌫"
                 val w = if (isDel) 1.55f else 1f
                 val btn = makeWeightedKey(
                     label = label,
-                    textSp = if (isDel) 11f else 9.5f,
+                    textDp = if (isDel) 11f else 9.5f,
                     kind = when {
                         isDel -> KeyKind.DELETE
                         isNum -> KeyKind.NUM
                         else -> KeyKind.ALPHA
                     }
-                ) { v ->
-                    dispatchTextWithFeedback(v, if (isDel) "\b" else label.lowercase())
-                }
+                ) { v -> dispatchTextWithFeedback(v, if (isDel) "\b" else label.lowercase()) }
                 row.addView(btn, LinearLayout.LayoutParams(0, keyH, w).apply {
                     if (idx < keys.lastIndex) rightMargin = keyGap
                 })
             }
-            if (sideSpacerWeight > 0f) {
-                row.addView(View(ctx), LinearLayout.LayoutParams(0, 1, sideSpacerWeight))
-            }
+            if (sideSpacerWeight > 0f) row.addView(View(ctx), LinearLayout.LayoutParams(0, 1, sideSpacerWeight))
             container.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = rowGap })
         }
 
@@ -1018,23 +1272,22 @@ class GlossyRemoteOverlay(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val spaceBtn = makeWeightedKey("SPACE", textSp = 9f, kind = KeyKind.SPACE) {
+        val spaceBtn = makeWeightedKey("SPACE", textDp = 9f, kind = KeyKind.SPACE) {
             dispatchTextWithFeedback(it, " ")
         }
-        val doneBtn = makeWeightedKey("↵ DONE", textSp = 9f, kind = KeyKind.DONE) { v ->
+        val doneBtn = makeWeightedKey("↵ DONE", textDp = 9f, kind = KeyKind.DONE) { v ->
             dispatchTextWithFeedback(v, "\n")
             onCloseQwerty()
         }
         bottomRow.addView(spaceBtn, LinearLayout.LayoutParams(0, keyH, 5.8f).apply { rightMargin = keyGap * 2 })
         bottomRow.addView(doneBtn, LinearLayout.LayoutParams(0, keyH, 4.2f))
         container.addView(bottomRow, LinearLayout.LayoutParams(-1, -2))
-
         return container
     }
 
     private enum class KeyKind { ALPHA, NUM, DELETE, SPACE, DONE }
 
-    private fun makeWeightedKey(label: String, textSp: Float, kind: KeyKind, onClick: (View) -> Unit): TextView {
+    private fun makeWeightedKey(label: String, textDp: Float, kind: KeyKind, onClick: (View) -> Unit): TextView {
         val isColorful = prefs.isColorfulTheme
         val (topCol, botCol, strokeCol) = when (kind) {
             KeyKind.DONE -> if (isColorful) {
@@ -1065,7 +1318,7 @@ class GlossyRemoteOverlay(
         }
         return TextView(ctx).apply {
             text = label
-            applyFixedSp(this, textSp)
+            applyFixedDp(this, textDp)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             isSingleLine = true
@@ -1073,6 +1326,7 @@ class GlossyRemoteOverlay(
             setTextColor(Color.WHITE)
             background = makeSelectableRoundedBg(topCol, botCol, strokeCol, cornerDp = 6f)
             setOnClickListener { onClick(it) }
+            attachPressBounce(this, 0.89f)
         }
     }
 
@@ -1107,8 +1361,8 @@ class GlossyRemoteOverlay(
             val outerR = min(cx, cy) - dp(2f)
             val innerR = outerR * 0.43f
             val isColorful = prefs.isColorfulTheme
+            val accent = modeAccentColor()
 
-            // Outer ring body
             ringPaint.shader = RadialGradient(
                 cx, cy - outerR * 0.25f, outerR * 1.15f,
                 if (isColorful) intArrayOf(Color.rgb(44, 52, 102), Color.rgb(18, 24, 54), Color.rgb(10, 14, 34))
@@ -1118,7 +1372,6 @@ class GlossyRemoteOverlay(
             )
             canvas.drawCircle(cx, cy, outerR, ringPaint)
 
-            // Active directional wedge highlight
             activeZone?.takeIf { it != RemoteAction.OK && it != RemoteAction.LONG_OK }?.let { dir ->
                 val startAngle = when (dir) {
                     RemoteAction.RIGHT -> -45f
@@ -1126,56 +1379,38 @@ class GlossyRemoteOverlay(
                     RemoteAction.LEFT -> 135f
                     else -> 225f
                 }
-                val glowColor = if (isColorful) when (dir) {
-                    RemoteAction.UP -> Color.argb(120, 0, 242, 254)
-                    RemoteAction.RIGHT -> Color.argb(120, 52, 211, 153)
-                    RemoteAction.DOWN -> Color.argb(120, 192, 132, 252)
-                    else -> Color.argb(120, 251, 191, 36)
-                } else Color.argb(90, 96, 165, 250)
-
-                highlightPaint.color = glowColor
+                highlightPaint.color = Color.argb(128, Color.red(accent), Color.green(accent), Color.blue(accent))
                 wedgeRect.set(cx - outerR + dp(2f), cy - outerR + dp(2f), cx + outerR - dp(2f), cy + outerR - dp(2f))
                 canvas.drawArc(wedgeRect, startAngle, 90f, true, highlightPaint)
             }
 
-            // Crisp outer rim
             ringStroke.strokeWidth = dp(1.4f)
             ringStroke.shader = LinearGradient(
                 0f, 0f, w, h,
-                if (isColorful) intArrayOf(Color.argb(215, 0, 232, 255), Color.argb(175, 168, 85, 247))
-                else intArrayOf(Color.argb(175, 180, 200, 230), Color.argb(120, 100, 125, 160)),
+                intArrayOf(accent, Color.argb(150, 168, 195, 240), accent),
                 null, Shader.TileMode.CLAMP
             )
             canvas.drawCircle(cx, cy, outerR, ringStroke)
 
-            // Crisp geometric directional triangles
             val midR = (outerR + innerR) / 2f
             val tri = outerR * 0.11f
-            drawTriangle(canvas, cx, cy - midR, tri, 0f,
-                if (isColorful) Color.rgb(0, 242, 254) else Color.WHITE, activeZone == RemoteAction.UP)
-            drawTriangle(canvas, cx, cy + midR, tri, 180f,
-                if (isColorful) Color.rgb(192, 132, 252) else Color.WHITE, activeZone == RemoteAction.DOWN)
-            drawTriangle(canvas, cx - midR, cy, tri, 270f,
-                if (isColorful) Color.rgb(251, 191, 36) else Color.WHITE, activeZone == RemoteAction.LEFT)
-            drawTriangle(canvas, cx + midR, cy, tri, 90f,
-                if (isColorful) Color.rgb(52, 211, 153) else Color.WHITE, activeZone == RemoteAction.RIGHT)
+            drawTriangle(canvas, cx, cy - midR, tri, 0f, if (isColorful) Color.rgb(0, 242, 254) else Color.WHITE, activeZone == RemoteAction.UP)
+            drawTriangle(canvas, cx, cy + midR, tri, 180f, if (isColorful) Color.rgb(192, 132, 252) else Color.WHITE, activeZone == RemoteAction.DOWN)
+            drawTriangle(canvas, cx - midR, cy, tri, 270f, if (isColorful) Color.rgb(251, 191, 36) else Color.WHITE, activeZone == RemoteAction.LEFT)
+            drawTriangle(canvas, cx + midR, cy, tri, 90f, if (isColorful) Color.rgb(52, 211, 153) else Color.WHITE, activeZone == RemoteAction.RIGHT)
 
-            // Raised center OK dome
             val okPressed = activeZone == RemoteAction.OK || activeZone == RemoteAction.LONG_OK
             val okR = innerR * (if (okPressed) 0.90f else 0.94f)
             okPaint.shader = LinearGradient(
                 cx, cy - okR, cx, cy + okR,
-                when {
-                    okPressed && isColorful -> intArrayOf(Color.rgb(0, 188, 224), Color.rgb(29, 78, 216))
-                    okPressed -> intArrayOf(Color.rgb(38, 118, 214), Color.rgb(24, 72, 168))
-                    isColorful -> intArrayOf(Color.rgb(0, 224, 255), Color.rgb(37, 99, 235))
-                    else -> intArrayOf(Color.rgb(66, 150, 245), Color.rgb(34, 92, 200))
-                },
+                intArrayOf(
+                    brighten(accent, if (okPressed) 0.80f else 1.05f),
+                    brighten(accent, if (okPressed) 0.42f else 0.56f)
+                ),
                 null, Shader.TileMode.CLAMP
             )
             canvas.drawCircle(cx, cy, okR, okPaint)
 
-            // Specular highlight on OK dome
             okSheen.shader = LinearGradient(
                 cx, cy - okR, cx, cy,
                 intArrayOf(Color.argb(95, 255, 255, 255), Color.TRANSPARENT),
@@ -1188,19 +1423,10 @@ class GlossyRemoteOverlay(
             canvas.drawCircle(cx, cy, okR, okStroke)
 
             okText.textSize = outerR * 0.25f
-            val textY = cy - (okText.descent() + okText.ascent()) / 2f
-            canvas.drawText("OK", cx, textY, okText)
+            canvas.drawText("OK", cx, cy - (okText.descent() + okText.ascent()) / 2f, okText)
         }
 
-        private fun drawTriangle(
-            canvas: Canvas,
-            tx: Float,
-            ty: Float,
-            size: Float,
-            angleDeg: Float,
-            color: Int,
-            active: Boolean
-        ) {
+        private fun drawTriangle(canvas: Canvas, tx: Float, ty: Float, size: Float, angleDeg: Float, color: Int, active: Boolean) {
             canvas.save()
             canvas.translate(tx, ty)
             canvas.rotate(angleDeg)
@@ -1223,7 +1449,6 @@ class GlossyRemoteOverlay(
             val outerR = min(cx, cy)
             if (dist > outerR + dp(4f)) return null
             if (dist <= outerR * 0.43f) return RemoteAction.OK
-
             val angle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble()))
             return when {
                 angle >= -45 && angle < 45 -> RemoteAction.RIGHT
@@ -1292,86 +1517,206 @@ class GlossyRemoteOverlay(
         }
     }
 
-    // ==================== SWIPE TRACKPAD ====================
-    private fun buildSwipeTrackpad(): View {
-        val isColorful = prefs.isColorfulTheme
-        val swipeMin = ViewConfiguration.get(ctx).scaledTouchSlop * 1.6f
-        var startX = 0f
-        var startY = 0f
-        var swiped = false
+    // ==================== SWIPE TRACKPAD WITH DIRECTIONAL GLOW PULSE ====================
+    private inner class SwipeTrackpadView(ctx: Context) : View(ctx) {
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            color = Color.argb(215, 210, 232, 255)
+        }
+        private val rect = RectF()
+        private var startX = 0f
+        private var startY = 0f
+        private var swiped = false
+        private var glowAction: RemoteAction? = null
+        private var glowAlpha = 0f
+        private var glowAnim: ValueAnimator? = null
+        private val swipeMin = ViewConfiguration.get(ctx).scaledTouchSlop * 1.6f
 
-        val pad = FrameLayout(ctx)
-        val detector = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
+        private val detector = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                if (!swiped) dispatchActionWithFeedback(pad, RemoteAction.OK)
+                if (!swiped) {
+                    triggerGlow(RemoteAction.OK)
+                    dispatchActionWithFeedback(this@SwipeTrackpadView, RemoteAction.OK)
+                }
                 return true
             }
-
             override fun onLongPress(e: MotionEvent) {
-                if (!swiped) dispatchActionWithFeedback(pad, RemoteAction.LONG_OK)
+                if (!swiped) {
+                    triggerGlow(RemoteAction.OK)
+                    dispatchActionWithFeedback(this@SwipeTrackpadView, RemoteAction.LONG_OK)
+                }
             }
         })
 
-        return pad.apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                if (isColorful) intArrayOf(Color.rgb(34, 28, 72), Color.rgb(14, 22, 56))
-                else intArrayOf(Color.rgb(32, 42, 66), Color.rgb(16, 22, 36))
-            ).apply {
-                cornerRadius = dp(18f)
-                setStroke(
-                    dpI(1),
-                    if (isColorful) Color.argb(190, 0, 232, 255) else Color.argb(150, 110, 175, 240)
-                )
+        private fun triggerGlow(action: RemoteAction) {
+            glowAction = action
+            glowAnim?.cancel()
+            glowAnim = ValueAnimator.ofFloat(1f, 0f).apply {
+                duration = 280L
+                addUpdateListener {
+                    glowAlpha = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
             }
-            addView(TextView(ctx).apply {
-                text = "▲\n◀   SWIPE   ▶\n▼\nTap = OK • Hold = Menu"
-                applyFixedSp(this, 8.5f)
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                setLineSpacing(dp(2f), 1f)
-                setTextColor(Color.rgb(210, 232, 255))
-            }, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        }
 
-            setOnTouchListener { _, ev ->
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        startX = ev.x
-                        startY = ev.y
-                        swiped = false
-                        alpha = 0.88f
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        if (!swiped) {
-                            val dx = ev.x - startX
-                            val dy = ev.y - startY
-                            if (abs(dx) >= swipeMin || abs(dy) >= swipeMin) {
-                                swiped = true
-                                val act = if (abs(dx) > abs(dy)) {
-                                    if (dx > 0f) RemoteAction.RIGHT else RemoteAction.LEFT
-                                } else {
-                                    if (dy > 0f) RemoteAction.DOWN else RemoteAction.UP
-                                }
-                                dispatchActionWithFeedback(this, act)
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val accent = modeAccentColor()
+            val r = dp(18f)
+            rect.set(dp(1.5f), dp(1.5f), w - dp(1.5f), h - dp(1.5f))
+
+            bgPaint.shader = LinearGradient(
+                0f, 0f, w, h,
+                intArrayOf(Color.rgb(32, 28, 70), Color.rgb(14, 22, 54)),
+                null, Shader.TileMode.CLAMP
+            )
+            canvas.drawRoundRect(rect, r, r, bgPaint)
+
+            if (glowAlpha > 0.01f && glowAction != null) {
+                val glowCol = Color.argb((glowAlpha * 165).toInt(), Color.red(accent), Color.green(accent), Color.blue(accent))
+                when (glowAction) {
+                    RemoteAction.UP -> glowPaint.shader = LinearGradient(0f, 0f, 0f, h * 0.45f, glowCol, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+                    RemoteAction.DOWN -> glowPaint.shader = LinearGradient(0f, h, 0f, h * 0.55f, glowCol, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+                    RemoteAction.LEFT -> glowPaint.shader = LinearGradient(0f, 0f, w * 0.45f, 0f, glowCol, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+                    RemoteAction.RIGHT -> glowPaint.shader = LinearGradient(w, 0f, w * 0.55f, 0f, glowCol, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+                    else -> glowPaint.shader = RadialGradient(w / 2f, h / 2f, w * 0.48f, glowCol, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+                }
+                canvas.drawRoundRect(rect, r, r, glowPaint)
+            }
+
+            borderPaint.strokeWidth = dp(1.2f)
+            borderPaint.color = Color.argb(185, Color.red(accent), Color.green(accent), Color.blue(accent))
+            canvas.drawRoundRect(rect, r, r, borderPaint)
+
+            val cy = h / 2f
+            textPaint.textSize = dp(9.5f)
+            canvas.drawText("▲", w / 2f, cy - dp(19f), textPaint)
+            canvas.drawText("◀  SWIPE  ▶", w / 2f, cy + dp(3f), textPaint)
+            canvas.drawText("▼", w / 2f, cy + dp(23f), textPaint)
+            textPaint.textSize = dp(7.5f)
+            textPaint.color = Color.argb(155, 210, 228, 250)
+            canvas.drawText("Tap = OK • Hold = Menu", w / 2f, h - dp(10f), textPaint)
+            textPaint.color = Color.argb(215, 210, 232, 255)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = event.x
+                    startY = event.y
+                    swiped = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!swiped) {
+                        val dx = event.x - startX
+                        val dy = event.y - startY
+                        if (abs(dx) >= swipeMin || abs(dy) >= swipeMin) {
+                            swiped = true
+                            val act = if (abs(dx) > abs(dy)) {
+                                if (dx > 0f) RemoteAction.RIGHT else RemoteAction.LEFT
+                            } else {
+                                if (dy > 0f) RemoteAction.DOWN else RemoteAction.UP
                             }
+                            triggerGlow(act)
+                            dispatchActionWithFeedback(this, act)
                         }
                     }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        alpha = 1f
-                    }
                 }
-                detector.onTouchEvent(ev)
-                true
             }
+            detector.onTouchEvent(event)
+            return true
         }
     }
 
-    // ==================== REUSABLE BUTTON BUILDERS ====================
+    // ==================== CRISP VECTOR ICONS ====================
+    private class PowerIconDrawable(private val color: Int, strokePx: Float) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = strokePx
+            color = this@PowerIconDrawable.color
+        }
+        private val arcRect = RectF()
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val s = min(b.width(), b.height()).toFloat()
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY() + s * 0.04f
+            val r = s * 0.34f
+            arcRect.set(cx - r, cy - r, cx + r, cy + r)
+            canvas.drawArc(arcRect, -52f, 284f, false, paint)
+            canvas.drawLine(cx, cy - r * 1.18f, cx, cy - r * 0.14f, paint)
+        }
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+        override fun setColorFilter(cf: ColorFilter?) { paint.colorFilter = cf }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    private class GearIconDrawable(private val color: Int, strokePx: Float) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = strokePx
+            color = this@GearIconDrawable.color
+        }
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val s = min(b.width(), b.height()).toFloat()
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val innerR = s * 0.17f
+            val outerR = s * 0.30f
+            canvas.drawCircle(cx, cy, innerR, paint)
+            canvas.drawCircle(cx, cy, outerR, paint)
+            for (i in 0 until 6) {
+                val a = Math.toRadians((i * 60).toDouble())
+                canvas.drawLine(
+                    cx + (Math.cos(a) * outerR * 0.92).toFloat(),
+                    cy + (Math.sin(a) * outerR * 0.92).toFloat(),
+                    cx + (Math.cos(a) * s * 0.42).toFloat(),
+                    cy + (Math.sin(a) * s * 0.42).toFloat(),
+                    paint
+                )
+            }
+        }
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+        override fun setColorFilter(cf: ColorFilter?) { paint.colorFilter = cf }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    // ==================== REUSABLE BUTTONS & PRESS BOUNCE ====================
+    private fun makeVectorCircleBtn(
+        icon: Drawable,
+        topCol: Int,
+        botCol: Int,
+        strokeCol: Int,
+        onClick: (View) -> Unit
+    ): View {
+        val box = FrameLayout(ctx).apply {
+            background = makeSelectableRoundedBg(topCol, botCol, strokeCol, cornerDp = 14f)
+            addView(View(ctx).apply { background = icon }, FrameLayout.LayoutParams(dpI(16), dpI(16), Gravity.CENTER))
+            setOnClickListener { onClick(it) }
+        }
+        attachPressBounce(box)
+        return box
+    }
+
     private fun makeHeaderChip(label: String, accent: Boolean, onClick: () -> Unit): TextView {
         val isColorful = prefs.isColorfulTheme
+        val modeCol = modeAccentColor()
         return TextView(ctx).apply {
             text = label
-            applyFixedSp(this, 8.5f)
+            applyFixedDp(this, 8.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             isSingleLine = true
@@ -1380,21 +1725,20 @@ class GlossyRemoteOverlay(
             setPadding(dpI(6), 0, dpI(6), 0)
             background = makeSelectableRoundedBg(
                 normalTop = when {
-                    accent && isColorful -> Color.rgb(0, 178, 224)
-                    accent -> Color.rgb(48, 128, 230)
+                    accent -> brighten(modeCol, 0.72f)
                     isColorful -> Color.rgb(54, 44, 88)
                     else -> Color.rgb(44, 52, 74)
                 },
                 normalBot = when {
-                    accent && isColorful -> Color.rgb(109, 40, 217)
-                    accent -> Color.rgb(28, 82, 180)
+                    accent -> brighten(modeCol, 0.42f)
                     isColorful -> Color.rgb(28, 24, 54)
                     else -> Color.rgb(24, 30, 46)
                 },
-                strokeColor = Color.argb(if (accent) 185 else 115, 255, 255, 255),
+                strokeColor = Color.argb(if (accent) 190 else 115, 255, 255, 255),
                 cornerDp = 7f
             )
             setOnClickListener { onClick() }
+            attachPressBounce(this)
         }
     }
 
@@ -1408,7 +1752,7 @@ class GlossyRemoteOverlay(
         onClick: (View) -> Unit
     ): TextView = TextView(ctx).apply {
         text = label
-        applyFixedSp(this, textSp)
+        applyFixedDp(this, textSp)
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
         isSingleLine = true
@@ -1416,13 +1760,14 @@ class GlossyRemoteOverlay(
         setTextColor(Color.WHITE)
         background = makeSelectableRoundedBg(topCol, botCol, strokeCol, cornerDp)
         setOnClickListener { onClick(it) }
+        attachPressBounce(this)
     }
 
     private fun makeNavPill(symbol: String, accentColor: Int, onClick: (View) -> Unit): TextView {
         val isColorful = prefs.isColorfulTheme
         return TextView(ctx).apply {
             text = symbol
-            applyFixedSp(this, 14f)
+            applyFixedDp(this, 14f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             includeFontPadding = false
@@ -1435,15 +1780,23 @@ class GlossyRemoteOverlay(
                 cornerDp = 10f
             )
             setOnClickListener { onClick(it) }
+            attachPressBounce(this)
         }
     }
 
-    private fun makeSelectableRoundedBg(
-        normalTop: Int,
-        normalBot: Int,
-        strokeColor: Int,
-        cornerDp: Float
-    ): StateListDrawable {
+    private fun attachPressBounce(view: View, downScale: Float = 0.92f) {
+        view.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> v.animate().scaleX(downScale).scaleY(downScale).setDuration(65L).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(145L)
+                        .setInterpolator(OvershootInterpolator(1.8f)).start()
+            }
+            false
+        }
+    }
+
+    private fun makeSelectableRoundedBg(normalTop: Int, normalBot: Int, strokeColor: Int, cornerDp: Float): StateListDrawable {
         val radius = dp(cornerDp)
         val pressed = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
@@ -1478,7 +1831,7 @@ class GlossyRemoteOverlay(
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     v.isPressed = true
-                    v.alpha = 0.65f
+                    v.animate().scaleX(0.90f).scaleY(0.90f).alpha(0.65f).setDuration(60L).start()
                     dispatchActionWithFeedback(v, action)
                     val r = object : Runnable {
                         override fun run() {
@@ -1494,7 +1847,7 @@ class GlossyRemoteOverlay(
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     v.isPressed = false
-                    v.alpha = 1f
+                    v.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(140L).start()
                     repeatRunnable?.let { handler.removeCallbacks(it) }
                     repeatRunnable = null
                     true
@@ -1505,7 +1858,7 @@ class GlossyRemoteOverlay(
         return view
     }
 
-    // ==================== PURE GPU 60FPS RESIZE (ZERO RECREATION!) ====================
+    // ==================== PURE GPU 60FPS RESIZE ====================
     private fun attachResizeListener(handle: View, labelView: TextView) {
         var startScale = 1f
         var startRawX = 0f
@@ -1519,6 +1872,7 @@ class GlossyRemoteOverlay(
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     scaleAnimator?.cancel()
+                    snapAnimator?.cancel()
                     startScale = currentScale
                     targetScale = currentScale
                     startRawX = event.rawX
@@ -1531,14 +1885,12 @@ class GlossyRemoteOverlay(
                 MotionEvent.ACTION_MOVE -> {
                     val dx = event.rawX - startRawX
                     val dy = event.rawY - startRawY
-                    if (!dragged && (abs(dx) > slop || abs(dy) > slop)) {
-                        dragged = true
-                    }
+                    if (!dragged && (abs(dx) > slop || abs(dy) > slop)) dragged = true
                     if (dragged) {
                         val delta = (dx + dy) / dp(210f)
+                        val unscaledW = currentUnscaledWidth()
                         val unscaledH = currentUnscaledHeight()
-                        targetScale = (startScale + delta).coerceIn(MIN_SCALE, maxFitScale(baseWidthPx, unscaledH))
-                        // Pure GPU matrix scaling — NO view rebuild, NO flicker, exact aspect ratio!
+                        targetScale = (startScale + delta).coerceIn(MIN_SCALE, maxFitScale(unscaledW, unscaledH))
                         applyTransform(targetScale, unscaledH, clampPos = true)
                         updateResizeLabel(currentScale, resizing = true)
                     }
@@ -1566,7 +1918,7 @@ class GlossyRemoteOverlay(
         }
     }
 
-    // ==================== DRAG MOVE LISTENERS ====================
+    // ==================== DRAG MOVE + MAGNETIC EDGE SNAP ====================
     private fun attachDragListener(handle: View) {
         var initX = 0
         var initY = 0
@@ -1577,6 +1929,8 @@ class GlossyRemoteOverlay(
             val lp = params ?: return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    snapAnimator?.cancel()
+                    isDragging = true
                     initX = lp.x
                     initY = lp.y
                     touchX = event.rawX
@@ -1594,9 +1948,8 @@ class GlossyRemoteOverlay(
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    clampOverlayToScreen()
-                    prefs.overlayX = lp.x
-                    prefs.overlayY = lp.y
+                    isDragging = false
+                    snapToNearestEdgeIfClose()
                     true
                 }
                 else -> false
@@ -1616,6 +1969,8 @@ class GlossyRemoteOverlay(
             val lp = params ?: return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    snapAnimator?.cancel()
+                    isDragging = true
                     initX = lp.x
                     initY = lp.y
                     touchX = event.rawX
@@ -1638,13 +1993,12 @@ class GlossyRemoteOverlay(
                     }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) {
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    isDragging = false
+                    if (!moved && event.actionMasked == MotionEvent.ACTION_UP) {
                         onClick()
                     } else {
-                        clampOverlayToScreen()
-                        prefs.overlayX = lp.x
-                        prefs.overlayY = lp.y
+                        snapToNearestEdgeIfClose()
                     }
                     true
                 }

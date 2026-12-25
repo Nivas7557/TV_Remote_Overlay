@@ -22,6 +22,8 @@ object RemoteTransportManager {
     const val EXTRA_ACTION_NAME = "remote_action"
     const val EXTRA_LONG_PRESS = "long_press"
     const val EXTRA_TEXT_CHAR = "text_char"
+    const val EXTRA_APP_PACKAGE = "app_package"
+    const val ACTION_NAME_LAUNCH_APP = "LAUNCH_APP"
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val readPool = Executors.newCachedThreadPool()
@@ -172,6 +174,28 @@ object RemoteTransportManager {
         ctx.sendBroadcast(makeIntent(LEGACY_ACTION_REMOTE_KEY))
     }
 
+    fun sendBroadcastLaunchApp(
+        ctx: Context,
+        targetPkg: String,
+        appPackage: String,
+        label: String
+    ) {
+        val makeIntent = { action: String ->
+            Intent(action).apply {
+                if (targetPkg.isNotBlank() && targetPkg != RemotePrefs.TARGET_ALL) {
+                    setPackage(targetPkg)
+                }
+                putExtra(EXTRA_KEY_CODE, 0)
+                putExtra(EXTRA_ACTION_NAME, ACTION_NAME_LAUNCH_APP)
+                putExtra(EXTRA_LONG_PRESS, false)
+                putExtra(EXTRA_APP_PACKAGE, appPackage)
+                putExtra(EXTRA_TEXT_CHAR, label)
+            }
+        }
+        ctx.sendBroadcast(makeIntent(ACTION_REMOTE_KEY))
+        ctx.sendBroadcast(makeIntent(LEGACY_ACTION_REMOTE_KEY))
+    }
+
     // --- Mode 2: Universal TV (Bluetooth HID) ---
     fun sendUniversalHidKey(keyCode: Int, longPress: Boolean = false) {
         BluetoothHidController.sendKeyEvent(keyCode, longPress)
@@ -256,6 +280,11 @@ object RemoteTransportManager {
         }
     }
 
+    fun sendWifiLaunchApp(prefs: RemotePrefs, appPackage: String, label: String) {
+        if (appPackage.isBlank()) return
+        sendWifiRaw(prefs, "APP:${appPackage.trim()}\n")
+    }
+
     fun sendWifiCommand(prefs: RemotePrefs, keyCode: Int, longPress: Boolean = false, textChar: String? = null) {
         val line = if (!textChar.isNullOrEmpty() && keyCode == 0) {
             "TEXT:$textChar\n"
@@ -263,6 +292,10 @@ object RemoteTransportManager {
             val lp = if (longPress) 1 else 0
             "KEY:$keyCode:$lp:${textChar ?: ""}\n"
         }
+        sendWifiRaw(prefs, line)
+    }
+
+    private fun sendWifiRaw(prefs: RemotePrefs, line: String) {
         ioExecutor.execute {
             try {
                 if (wifiWriter == null || wifiSocket?.isClosed == true) {
@@ -467,6 +500,17 @@ object TvRemoteBridge {
                     return@forEachLine
                 }
                 if (!authorized) return@forEachLine
+                if (line.startsWith("APP:")) {
+                    val pkg = line.removePrefix("APP:").trim()
+                    if (pkg.isNotEmpty()) {
+                        activity.runOnUiThread {
+                            val pm = activity.packageManager
+                            val launch = pm.getLeanbackLaunchIntentForPackage(pkg) ?: pm.getLaunchIntentForPackage(pkg)
+                            if (launch != null) activity.startActivity(launch)
+                        }
+                    }
+                    return@forEachLine
+                }
                 if (line.startsWith("KEY:")) {
                     val parts = line.split(":", limit = 4)
                     val code = parts.getOrNull(1)?.toIntOrNull() ?: 0

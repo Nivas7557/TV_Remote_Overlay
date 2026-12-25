@@ -148,6 +148,13 @@ class RemotePrefs(private val ctx: Context) {
         get() = prefs.getInt("overlay_y", 180)
         set(value) = prefs.edit().putInt("overlay_y", value).apply()
 
+    var quickShortcuts: List<QuickShortcut>
+        get() = QuickShortcuts.fromJson(prefs.getString("quick_shortcuts_json", null))
+        set(value) {
+            prefs.edit().putString("quick_shortcuts_json", QuickShortcuts.toJson(value)).apply()
+            notifyStateChanged()
+        }
+
     fun isGlobalTarget(): Boolean = targetPackage == TARGET_ALL || targetPackage.isBlank()
 
     private fun notifyStateChanged() {
