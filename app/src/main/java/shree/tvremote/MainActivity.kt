@@ -160,6 +160,9 @@ class MainActivity : Activity() {
             BluetoothHidController.hasConnectPermission(this)
         ) {
             BluetoothHidController.ensureRegistered(this)
+            if (prefs.hidDeviceAddress.isNotBlank()) {
+                BluetoothHidController.checkA2dpAudioConflict(this, prefs.hidDeviceAddress)
+            }
         }
         refreshStatus()
     }
@@ -1029,7 +1032,7 @@ class MainActivity : Activity() {
             }
         }
         card.addView(TextView(this).apply {
-            text = "MODE 3: WI-FI TV BRIDGE v2 (AUTO-DISCOVERY)"
+            text = "MODE 3: WI-FI TV (NATIVE ANDROID TV v2 & BRIDGE)"
             textSize = 9.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.rgb(125, 240, 255))
@@ -1097,7 +1100,14 @@ class MainActivity : Activity() {
         val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         btnRow.addView(makeActionPill("Connect", true, RemotePrefs.ENGINE_WIFI) {
             saveWifiInputs()
-            RemoteTransportManager.connectWifi(prefs.wifiHost, prefs.wifiPort, prefs.wifiPairCode, this)
+            if (RemoteTransportManager.isNativeAtvPort(prefs.wifiPort) &&
+                prefs.wifiHost.isNotBlank() &&
+                !AndroidTvRemoteV2.isHostPaired(this, prefs.wifiHost)
+            ) {
+                startNativeAtvPairingFlow(prefs.wifiHost)
+            } else {
+                RemoteTransportManager.connectWifi(prefs.wifiHost, prefs.wifiPort, prefs.wifiPairCode, this)
+            }
         }, LinearLayout.LayoutParams(0, -2, 1.0f).apply { rightMargin = dp(4) })
         btnRow.addView(makeActionPill("Auto Scan", false) {
             saveWifiInputs()
@@ -1109,7 +1119,7 @@ class MainActivity : Activity() {
         card.addView(btnRow)
 
         card.addView(TextView(this).apply {
-            text = "Works on Wi-Fi Router & Phone Hotspot (mDNS + Port 7079)."
+            text = "Native Android TV (6466/6467 TLS PIN — zero TV app) & Bridge (7079). Works over Hotspot & Wi-Fi."
             textSize = 10f
             setTextColor(Color.argb(165, 180, 222, 245))
             setPadding(0, dp(6), 0, 0)
@@ -1141,7 +1151,13 @@ class MainActivity : Activity() {
                     wifiPortInput.setText(tv.port.toString())
                     wifiPairInput.setText(tv.pairCode)
                     saveWifiInputs()
-                    RemoteTransportManager.connectWifi(tv.host, tv.port, tv.pairCode, this@MainActivity)
+                    if (RemoteTransportManager.isNativeAtvPort(tv.port) &&
+                        !AndroidTvRemoteV2.isHostPaired(this@MainActivity, tv.host)
+                    ) {
+                        startNativeAtvPairingFlow(tv.host)
+                    } else {
+                        RemoteTransportManager.connectWifi(tv.host, tv.port, tv.pairCode, this@MainActivity)
+                    }
                 }
                 setOnLongClickListener {
                     prefs.removeSavedWifiTv(tv.host, tv.port)
@@ -1282,7 +1298,7 @@ class MainActivity : Activity() {
             engine == RemotePrefs.ENGINE_UNIVERSAL_HID ->
                 readinessBannerTv.text = "3-in-1 BT HID: Keyboard + TV Keys + Air Mouse Cursor (no TV app)."
             else ->
-                readinessBannerTv.text = "Tap Auto Scan to discover TVs on Wi-Fi or Hotspot (port 7079)."
+                readinessBannerTv.text = "Tap Auto Scan to find Android TV over Wi-Fi or Hotspot (zero TV app needed)."
         }
 
         val enabled = prefs.isSimulatorEnabled
@@ -1384,13 +1400,20 @@ class MainActivity : Activity() {
             hidFixTipCard.visibility = if (BluetoothHidController.lastFailureNeedsRepair || BluetoothHidController.mouseTxFailCount > 0) View.VISIBLE else View.GONE
         }
 
-        val pingSuffix = if (RemoteTransportManager.isWifiConnected() && RemoteTransportManager.wifiPingMs >= 0) {
-            " • ${RemoteTransportManager.wifiPingMs}ms"
+        val useNativeStatus = AndroidTvRemoteV2.isConnected() ||
+            AndroidTvRemoteV2.isPairingActive ||
+            RemoteTransportManager.isNativeAtvPort(prefs.wifiPort)
+        val displayStatus = if (useNativeStatus) AndroidTvRemoteV2.status else RemoteTransportManager.wifiStatus
+        val activePing = if (AndroidTvRemoteV2.isConnected()) AndroidTvRemoteV2.pingMs else RemoteTransportManager.wifiPingMs
+        val pingSuffix = if (RemoteTransportManager.isWifiConnected() && activePing >= 0) {
+            " • ${activePing}ms"
         } else ""
-        wifiStatusTv.text = "Status: ${RemoteTransportManager.wifiStatus}$pingSuffix"
+        wifiStatusTv.text = "Status: $displayStatus$pingSuffix"
         wifiStatusTv.setTextColor(
             when {
-                RemoteTransportManager.wifiAuthFailed -> Color.rgb(255, 132, 148)
+                RemoteTransportManager.wifiAuthFailed ||
+                    (useNativeStatus && AndroidTvRemoteV2.lastError.isNotEmpty() && !AndroidTvRemoteV2.isConnected()) ->
+                    Color.rgb(255, 132, 148)
                 RemoteTransportManager.isWifiConnected() -> Color.rgb(74, 240, 162)
                 else -> Color.rgb(255, 195, 95)
             }
@@ -1527,7 +1550,7 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(10), dp(16), dp(8))
         }
         val statusHeader = TextView(this).apply {
-            text = "Scanning Wi-Fi & Hotspot (mDNS + Port 7079)..."
+            text = "Scanning Wi-Fi & Hotspot (Android TV 6466 + Bridge 7079)..."
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.rgb(0, 145, 190))
@@ -1552,13 +1575,17 @@ class MainActivity : Activity() {
         }
 
         fun formatEntry(tv: RemoteTransportManager.DiscoveredTv): String {
-            val tag = if (tv.isDirectBridge) "★ " else ""
+            val tag = if (tv.isDirectBridge || tv.kind == RemoteTransportManager.DiscoveredKind.NATIVE_ATV) "★ " else ""
             return "$tag${tv.name}\n${tv.host}:${tv.port} • ${tv.source} • ${tv.badgeLabel}"
         }
 
         fun refreshList() {
             foundList.sortWith(compareBy<RemoteTransportManager.DiscoveredTv> {
-                if (it.isDirectBridge) 0 else 1
+                when (it.kind) {
+                    RemoteTransportManager.DiscoveredKind.NATIVE_ATV -> 0
+                    RemoteTransportManager.DiscoveredKind.BRIDGE -> 1
+                    else -> 2
+                }
             }.thenBy { it.name.lowercase() })
             displayItems.clear()
             foundList.forEach { displayItems.add(formatEntry(it)) }
@@ -1570,35 +1597,56 @@ class MainActivity : Activity() {
             val selected = foundList[position]
             RemoteTransportManager.cancelWifiScan()
             dialog.dismiss()
-            if (selected.isDirectBridge) {
-                wifiHostInput.setText(selected.host)
-                wifiPortInput.setText(selected.port.toString())
-                saveWifiInputs()
-                RemoteTransportManager.connectWifi(selected.host, selected.port, prefs.wifiPairCode, this)
-            } else {
-                val reason = when (selected.kind) {
-                    RemoteTransportManager.DiscoveredKind.NATIVE_ATV ->
-                        "${selected.name} (${selected.host}:${selected.port}) uses Android TV Remote v2 TLS pairing.\n\nDirect control without TLS certificates isn't possible on this port. Use Universal BT HID (zero TV app) or run TvRemoteBridge.kt v2 inside your TV app."
-                    RemoteTransportManager.DiscoveredKind.CAST ->
-                        "${selected.name} (${selected.host}:${selected.port}) exposes a Cast info port (not a D-Pad remote bridge).\n\nFor instant full remote control with zero TV app, switch to Universal BT HID."
-                    else ->
-                        "${selected.name} (${selected.host}:${selected.port}) is an ADB debug port (requires ADB authentication).\n\nUse Universal BT HID or TvRemoteBridge.kt v2 (port 7079) for remote control."
+            when (selected.kind) {
+                RemoteTransportManager.DiscoveredKind.NATIVE_ATV -> {
+                    wifiHostInput.setText(selected.host)
+                    wifiPortInput.setText(AndroidTvRemoteV2.PORT_REMOTE.toString())
+                    saveWifiInputs()
+                    if (AndroidTvRemoteV2.isHostPaired(this, selected.host)) {
+                        AlertDialog.Builder(this)
+                            .setTitle(selected.name)
+                            .setMessage("${selected.host} is already paired with this phone.\n\nConnect directly on port 6466, or re-pair with a new 6-char PIN on TV?")
+                            .setPositiveButton("Connect") { _, _ ->
+                                RemoteTransportManager.connectWifi(selected.host, AndroidTvRemoteV2.PORT_REMOTE, "", this)
+                            }
+                            .setNeutralButton("Re-Pair PIN") { _, _ ->
+                                startNativeAtvPairingFlow(selected.host)
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    } else {
+                        startNativeAtvPairingFlow(selected.host)
+                    }
                 }
-                AlertDialog.Builder(this)
-                    .setTitle(selected.badgeLabel)
-                    .setMessage(reason)
-                    .setPositiveButton("Use BT HID") { _, _ ->
-                        selectEngineTab(RemotePrefs.ENGINE_UNIVERSAL_HID)
+                RemoteTransportManager.DiscoveredKind.BRIDGE -> {
+                    wifiHostInput.setText(selected.host)
+                    wifiPortInput.setText(selected.port.toString())
+                    saveWifiInputs()
+                    RemoteTransportManager.connectWifi(selected.host, selected.port, prefs.wifiPairCode, this)
+                }
+                else -> {
+                    val reason = when (selected.kind) {
+                        RemoteTransportManager.DiscoveredKind.CAST ->
+                            "${selected.name} (${selected.host}:${selected.port}) exposes a Cast info port (not a D-Pad remote port).\n\nFor instant remote control with zero TV app, pick the Android TV (6466) entry or use Universal BT HID."
+                        else ->
+                            "${selected.name} (${selected.host}:${selected.port}) is an ADB debug port (requires ADB authentication).\n\nUse Android TV Native (6466) or Universal BT HID for remote control."
                     }
-                    .setNeutralButton("TV Code (v2)") { _, _ ->
-                        showTvBridgeCodeDialog()
-                    }
-                    .setNegativeButton("Fill IP Anyway") { _, _ ->
-                        wifiHostInput.setText(selected.host)
-                        wifiPortInput.setText(selected.port.toString())
-                        saveWifiInputs()
-                    }
-                    .show()
+                    AlertDialog.Builder(this)
+                        .setTitle(selected.badgeLabel)
+                        .setMessage(reason)
+                        .setPositiveButton("Use BT HID") { _, _ ->
+                            selectEngineTab(RemotePrefs.ENGINE_UNIVERSAL_HID)
+                        }
+                        .setNeutralButton("TV Code (v2)") { _, _ ->
+                            showTvBridgeCodeDialog()
+                        }
+                        .setNegativeButton("Fill IP Anyway") { _, _ ->
+                            wifiHostInput.setText(selected.host)
+                            wifiPortInput.setText(selected.port.toString())
+                            saveWifiInputs()
+                        }
+                        .show()
+                }
             }
         }
 
@@ -1628,6 +1676,87 @@ class MainActivity : Activity() {
         )
     }
 
+    private fun startNativeAtvPairingFlow(host: String) {
+        val cleanHost = host.trim()
+        if (cleanHost.isEmpty()) {
+            Toast.makeText(this, "Enter TV IP address or tap Auto Scan first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val progressDialog = AlertDialog.Builder(this)
+            .setTitle("Pairing Android TV")
+            .setMessage("Connecting to $cleanHost:${AndroidTvRemoteV2.PORT_PAIRING}...\nLook at your TV screen for the 6-character code.")
+            .setCancelable(true)
+            .setNegativeButton("Cancel") { _, _ ->
+                RemoteTransportManager.cancelNativeAtvPairing()
+            }
+            .create()
+        progressDialog.setOnCancelListener {
+            RemoteTransportManager.cancelNativeAtvPairing()
+        }
+        progressDialog.show()
+
+        RemoteTransportManager.startNativeAtvPairing(
+            this,
+            cleanHost,
+            onPinPromptReady = {
+                if (isFinishing || isDestroyed) return@startNativeAtvPairing
+                if (progressDialog.isShowing) progressDialog.dismiss()
+
+                val pinBox = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(20), dp(10), dp(20), dp(4))
+                }
+                val pinInput = EditText(this).apply {
+                    hint = "E.g. A1B2C3"
+                    typeface = Typeface.MONOSPACE
+                    textSize = 20f
+                    gravity = Gravity.CENTER
+                    setSingleLine(true)
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                    filters = arrayOf(android.text.InputFilter.AllCaps(), android.text.InputFilter.LengthFilter(6))
+                }
+                pinBox.addView(pinInput, LinearLayout.LayoutParams(-1, -2))
+
+                val pinDialog = AlertDialog.Builder(this)
+                    .setTitle("Enter TV Pairing Code")
+                    .setMessage("Type the 6-character HEX code (0–9, A–F) shown on your TV:")
+                    .setView(pinBox)
+                    .setCancelable(true)
+                    .setPositiveButton("Pair & Connect") { _, _ ->
+                        val code = pinInput.text.toString().trim()
+                        RemoteTransportManager.submitNativeAtvPairingCode(
+                            this,
+                            code,
+                            onPairedAndConnected = {
+                                if (isFinishing || isDestroyed) return@submitNativeAtvPairingCode
+                                prefs.rememberWifiTv("Android TV", cleanHost, AndroidTvRemoteV2.PORT_REMOTE, "")
+                                Toast.makeText(this, "Paired & connected to Android TV ($cleanHost)!", Toast.LENGTH_LONG).show()
+                                refreshConnectionStatuses()
+                            },
+                            onError = { errMsg ->
+                                if (isFinishing || isDestroyed) return@submitNativeAtvPairingCode
+                                Toast.makeText(this, "Pairing failed: $errMsg", Toast.LENGTH_LONG).show()
+                                refreshConnectionStatuses()
+                            }
+                        )
+                    }
+                    .setNegativeButton("Cancel") { _, _ ->
+                        RemoteTransportManager.cancelNativeAtvPairing()
+                    }
+                    .create()
+                pinDialog.setOnCancelListener {
+                    RemoteTransportManager.cancelNativeAtvPairing()
+                }
+                pinDialog.show()
+            },
+            onError = { errMsg ->
+                if (isFinishing || isDestroyed) return@startNativeAtvPairing
+                if (progressDialog.isShowing) progressDialog.dismiss()
+                Toast.makeText(this, "Could not start TV pairing: $errMsg", Toast.LENGTH_LONG).show()
+                refreshConnectionStatuses()
+            }
+        )
+    }
 
     private fun saveWifiInputs() {
         var rawHost = wifiHostInput.text.toString().trim()

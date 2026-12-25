@@ -121,7 +121,14 @@ object RemoteTransportManager {
         BluetoothHidController.setStatusCallback {
             notifyStatusChanged()
         }
+        AndroidTvRemoteV2.setCallbacks(
+            stateCb = { notifyStatusChanged() },
+            textFocusCb = { notifyTextFocus(it) }
+        )
     }
+
+    fun isNativeAtvPort(port: Int): Boolean =
+        port == AndroidTvRemoteV2.PORT_REMOTE || port == AndroidTvRemoteV2.PORT_PAIRING
 
     fun addStatusListener(listener: () -> Unit) {
         statusListeners.add(listener)
@@ -167,7 +174,8 @@ object RemoteTransportManager {
         }
     }
 
-    fun isWifiConnected(): Boolean = wifiSocket?.isConnected == true && wifiSocket?.isClosed == false
+    fun isWifiConnected(): Boolean =
+        AndroidTvRemoteV2.isConnected() || (wifiSocket?.isConnected == true && wifiSocket?.isClosed == false)
 
     fun isHidConnected(): Boolean = BluetoothHidController.isConnected()
 
@@ -207,13 +215,22 @@ object RemoteTransportManager {
                 }
             }
             RemotePrefs.ENGINE_WIFI -> {
-                if (isWifiConnected()) {
+                if (AndroidTvRemoteV2.isConnected()) {
+                    val host = AndroidTvRemoteV2.connectedHost.ifBlank { prefs.wifiHost }
+                    val lat = if (AndroidTvRemoteV2.pingMs >= 0) " • ${AndroidTvRemoteV2.pingMs}ms" else ""
+                    ConnectionSummary(true, "Android TV", "Connected: Android TV ($host:6466)$lat • Native TV v2")
+                } else if (isWifiConnected()) {
                     val label = connectedTvName.ifBlank { prefs.wifiHost }
                     val lat = if (wifiPingMs >= 0) " • ${wifiPingMs}ms" else ""
                     ConnectionSummary(true, label, "Connected: $label (${prefs.wifiHost}:${prefs.wifiPort})$lat • Wi-Fi")
                 } else {
                     val target = if (prefs.wifiHost.isNotBlank()) "${prefs.wifiHost}:${prefs.wifiPort}" else "No TV IP"
-                    ConnectionSummary(false, "Wi-Fi: Off", "Wi-Fi TV: $wifiStatus ($target)")
+                    val st = if (isNativeAtvPort(prefs.wifiPort) || AndroidTvRemoteV2.isPairingActive) {
+                        AndroidTvRemoteV2.status
+                    } else {
+                        wifiStatus
+                    }
+                    ConnectionSummary(false, "Wi-Fi: Off", "Wi-Fi TV: $st ($target)")
                 }
             }
             else -> {
@@ -336,11 +353,34 @@ object RemoteTransportManager {
 
     fun sendUniversalHidMouseTestNudge(): Boolean = BluetoothHidController.sendMouseTestNudge()
 
-    // --- Mode 3: Wi-Fi TV (mDNS Auto-Discovery + Hotspot Scan + Heartbeat + Auth) ---
+    // --- Mode 3: Wi-Fi TV (Native Android TV v2 TLS 6466/6467 + Bridge v2 TCP 7079) ---
+    fun startNativeAtvPairing(
+        ctx: Context,
+        host: String,
+        onPinPromptReady: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        ioExecutor.execute { closeWifiInternal() }
+        AndroidTvRemoteV2.startPairing(ctx, host, onPinPromptReady, onError)
+    }
+
+    fun submitNativeAtvPairingCode(
+        ctx: Context,
+        code: String,
+        onPairedAndConnected: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        AndroidTvRemoteV2.submitPairingCode(ctx, code, onPairedAndConnected, onError)
+    }
+
+    fun cancelNativeAtvPairing() {
+        AndroidTvRemoteV2.cancelPairing()
+    }
+
     fun connectWifi(host: String, port: Int, pairCode: String = "", ctx: Context? = null) {
         val cleanHost = host.trim()
         if (cleanHost.isBlank()) {
-            wifiStatus = "Enter TV IP or tap Scan"
+            wifiStatus = "Enter TV IP or tap Auto Scan"
             notifyStatusChanged()
             return
         }
@@ -349,6 +389,14 @@ object RemoteTransportManager {
         activeWifiPin = pairCode.trim()
         wifiAuthFailed = false
         wifiPingMs = -1L
+
+        if (isNativeAtvPort(port) && ctx != null) {
+            ioExecutor.execute { closeWifiInternal() }
+            AndroidTvRemoteV2.connect(ctx, cleanHost, AndroidTvRemoteV2.PORT_REMOTE)
+            return
+        }
+
+        AndroidTvRemoteV2.disconnect()
         wifiStatus = "Connecting to $cleanHost:$port..."
         notifyStatusChanged()
         ioExecutor.execute {
@@ -383,6 +431,7 @@ object RemoteTransportManager {
     }
 
     fun disconnectWifi() {
+        AndroidTvRemoteV2.disconnect()
         ioExecutor.execute {
             closeWifiInternal()
             wifiAuthFailed = false
@@ -503,15 +552,33 @@ object RemoteTransportManager {
     }
 
     fun requestWifiAppList(prefs: RemotePrefs) {
+        if (AndroidTvRemoteV2.isConnected() || isNativeAtvPort(prefs.wifiPort)) return
         sendWifiRaw(prefs, "LIST_APPS\n")
     }
 
     fun sendWifiLaunchApp(prefs: RemotePrefs, appPackage: String, label: String) {
         if (appPackage.isBlank()) return
+        if (AndroidTvRemoteV2.isConnected()) {
+            AndroidTvRemoteV2.sendAppLink(appPackage)
+            return
+        }
         sendWifiRaw(prefs, "APP:${appPackage.trim()}\n")
     }
 
     fun sendWifiCursor(prefs: RemotePrefs, dx: Int, dy: Int, click: Boolean, rightClick: Boolean = false, scroll: Int = 0) {
+        if (AndroidTvRemoteV2.isConnected() || isNativeAtvPort(prefs.wifiPort)) {
+            val code = when {
+                rightClick -> KeyEvent.KEYCODE_BACK
+                click -> KeyEvent.KEYCODE_DPAD_CENTER
+                scroll != 0 -> if (scroll > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+                kotlin.math.abs(dx) < 24 && kotlin.math.abs(dy) < 24 -> return
+                kotlin.math.abs(dx) > kotlin.math.abs(dy) ->
+                    if (dx > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+                else -> if (dy > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+            }
+            AndroidTvRemoteV2.sendKey(code, false)
+            return
+        }
         val line = when {
             rightClick -> "MOUSE:RCLICK\n"
             click -> "MOUSE:CLICK\n"
@@ -522,6 +589,13 @@ object RemoteTransportManager {
     }
 
     fun sendWifiCommand(prefs: RemotePrefs, keyCode: Int, longPress: Boolean = false, textChar: String? = null) {
+        if (AndroidTvRemoteV2.isConnected() || isNativeAtvPort(prefs.wifiPort)) {
+            val resolved = if (keyCode != 0) keyCode else charToKeyCode(textChar.orEmpty())
+            if (resolved != 0) {
+                AndroidTvRemoteV2.sendKey(resolved, longPress)
+            }
+            return
+        }
         val line = if (!textChar.isNullOrEmpty() && keyCode == 0) {
             "TEXT:$textChar\n"
         } else {

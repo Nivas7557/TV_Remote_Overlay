@@ -245,6 +245,9 @@ object BluetoothHidController {
     private var connectingStartedAtMs: Long = 0L
 
     @Volatile
+    private var lastConnectedAtMs: Long = 0L
+
+    @Volatile
     private var autoRetryCount: Int = 0
 
     @Volatile
@@ -426,11 +429,13 @@ object BluetoothHidController {
         val existing = hidDevice
         if (existing != null) {
             if (isRegistered) {
+                val savedAddr = autoConnectAddress?.takeIf { it.isNotBlank() }
+                    ?: connectedTvAddress.ifBlank { RemotePrefs(ctx).hidDeviceAddress }
+                if (savedAddr.isNotBlank()) checkA2dpAudioConflict(ctx, savedAddr)
                 if (!pendingConnectAddress.isNullOrBlank()) {
                     connectInternal(adapter, pendingConnectAddress!!)
                 } else if (isConnected()) {
                     updateStatus("Connected ($connectedTvName)", LinkState.CONNECTED)
-                    checkA2dpAudioConflict(ctx, connectedTvAddress)
                 } else {
                     updateStatus("Ready • Keyboard + TV + Air Mouse", LinkState.READY)
                 }
@@ -537,10 +542,10 @@ object BluetoothHidController {
                 when (state) {
                     BluetoothProfile.STATE_CONNECTED -> {
                         cancelPendingTimers()
-                        autoRetryCount = 0
                         lastFailureNeedsRepair = false
                         userRequestedDisconnect = false
                         connectingStartedAtMs = 0L
+                        lastConnectedAtMs = System.currentTimeMillis()
                         connectedDevice = device
                         connectedTvName = devName
                         connectedTvAddress = devAddr
@@ -554,19 +559,26 @@ object BluetoothHidController {
                         connectingStartedAtMs = System.currentTimeMillis()
                         if (devAddr.isNotBlank()) activeConnectAddress = devAddr
                         activeConnectName = devName
+                        appContext?.let { checkA2dpAudioConflict(it, devAddr) }
                         updateStatus("Connecting to $devName...", LinkState.CONNECTING)
                     }
                     BluetoothProfile.STATE_DISCONNECTED -> {
+                        val now = System.currentTimeMillis()
                         val wasConnecting = connectingStartedAtMs > 0L
-                        val elapsedMs = if (wasConnecting) System.currentTimeMillis() - connectingStartedAtMs else -1L
+                        val connectElapsedMs = if (wasConnecting) now - connectingStartedAtMs else -1L
+                        val connectedDurationMs = if (lastConnectedAtMs > 0L) now - lastConnectedAtMs else -1L
                         connectingStartedAtMs = 0L
-                        val wasActive = connectedDevice?.address == devAddr || (connectedDevice == null && wasConnecting)
+                        lastConnectedAtMs = 0L
+                        val wasRapidDrop = (wasConnecting && connectElapsedMs in 0..7000L) ||
+                            (connectedDurationMs in 0..5500L)
+                        val wasActive = connectedDevice?.address == devAddr || (connectedDevice == null && (wasConnecting || wasRapidDrop))
                         if (connectedDevice?.address == devAddr) {
                             connectedDevice = null
                             connectedTvName = ""
                             connectedTvAddress = ""
                         }
-                        isA2dpAudioConflict = false
+                        val checkAddr = devAddr.ifBlank { activeConnectAddress }
+                        appContext?.let { if (checkAddr.isNotBlank()) checkA2dpAudioConflict(it, checkAddr) }
 
                         if (userRequestedDisconnect) {
                             userRequestedDisconnect = false
@@ -576,8 +588,8 @@ object BluetoothHidController {
                             return
                         }
 
-                        // Up to 2 automatic retries with progressive backoff for sleepy TV BT stacks
-                        if (wasConnecting && elapsedMs in 0..4800L && devAddr.isNotBlank() && autoRetryCount < 2) {
+                        // Up to 2 automatic retries when there is NO A2DP conflict
+                        if (wasRapidDrop && !isA2dpAudioConflict && devAddr.isNotBlank() && autoRetryCount < 2) {
                             autoRetryCount += 1
                             val delayMs = if (autoRetryCount == 1) 900L else 1800L
                             pendingConnectAddress = devAddr
@@ -593,10 +605,15 @@ object BluetoothHidController {
                             return
                         }
 
-                        if (wasConnecting && elapsedMs in 0..5500L) {
+                        if (wasRapidDrop) {
                             pendingConnectAddress = null
                             lastFailureNeedsRepair = true
-                            updateStatus("$devName rejected HID • Unpair & re-pair from TV Accessories", LinkState.NEEDS_REPAIR)
+                            val msg = if (isA2dpAudioConflict) {
+                                "$devName is using Media Audio (A2DP) • Turn OFF Media Audio & re-pair from TV Accessories"
+                            } else {
+                                "$devName dropped HID • Unpair & re-pair from TV Remotes & Accessories"
+                            }
+                            updateStatus(msg, LinkState.NEEDS_REPAIR)
                         } else if (wasActive && isRegistered) {
                             pendingConnectAddress = null
                             updateStatus("Disconnected from $devName • Tap Connect", LinkState.READY)
