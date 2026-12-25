@@ -84,6 +84,8 @@ jobs:
             mkdir -p private_apk_repo/_signing
             cp ~/.android/debug.keystore private_apk_repo/_signing/tv_remote_sim_debug.keystore
           fi
+          # Keep root debug.keystore aligned with the persistent CI keystore so app/build.gradle never signs with a stray key.
+          cp ~/.android/debug.keystore ./debug.keystore
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v5
@@ -108,7 +110,11 @@ jobs:
           fi
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1)
           if [ -n "$AAPT2" ]; then
-            "$AAPT2" dump badging "$APK_PATH" > /dev/null
+            "$AAPT2" dump badging "$APK_PATH" | head -n 1
+          fi
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK_PATH" | grep -E "Signer #1 certificate (DN|SHA-256)"
           fi
 
       # Rotate builds ONLY inside TARGET_FOLDER and push all existing folders + keystore cleanly.

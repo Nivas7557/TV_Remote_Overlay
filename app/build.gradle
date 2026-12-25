@@ -1,17 +1,29 @@
 // Important instructions:
 // - Keep dependencies empty and enable R8 shrinking so the standalone simulator APK stays ~300 KB.
-// - Derive monotonic versionCode and 0.X.Y versionName automatically from GitHub Actions run number.
+// - Derive strictly monotonic versionCode across GitHub Actions and local/AI Studio builds so APK updates install in-place without downgrades.
 
 plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.android'
 }
 
-def runNumber = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInteger()
+def runNumberEnv = System.getenv("GITHUB_RUN_NUMBER")?.trim()
+def isCiBuild = runNumberEnv != null && runNumberEnv.isInteger()
+def runNumber = isCiBuild ? runNumberEnv.toInteger() : 1
 def verMajor = runNumber.intdiv(100)
 def verMinor = (runNumber.intdiv(10)) % 10
 def verPatch = runNumber % 10
-def autoVersionName = "${verMajor}.${verMinor}.${verPatch}"
+def nowUtc = java.time.Instant.now()
+def utcStamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd.HHmm")
+        .withZone(java.time.ZoneOffset.UTC)
+        .format(nowUtc)
+def autoVersionName = isCiBuild ? "${verMajor}.${verMinor}.${verPatch}" : "0.0.${runNumber}-${utcStamp}"
+
+// Seconds since 2025-01-01T00:00:00Z fits in signed 32-bit Int until ~2093 and increases on every build.
+def epochBaseSec = 1735689600L
+def elapsedSec = nowUtc.getEpochSecond() - epochBaseSec
+def epochVersionCode = (elapsedSec > 0L ? Math.min(elapsedSec, (long) Integer.MAX_VALUE) : 1L).toInteger()
+def autoVersionCode = Math.max(runNumber, epochVersionCode)
 
 android {
     namespace 'shree.tvremote'
@@ -21,7 +33,7 @@ android {
         applicationId "shree.tvremote"
         minSdk 24
         targetSdk 34
-        versionCode runNumber
+        versionCode autoVersionCode
         versionName autoVersionName
     }
 
