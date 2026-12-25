@@ -90,6 +90,7 @@ class MainActivity : Activity() {
     private lateinit var targetAppTv: TextView
     private lateinit var hidDeviceTv: TextView
     private lateinit var hidStatusTv: TextView
+    private lateinit var hidFixTipCard: LinearLayout
     private lateinit var wifiStatusTv: TextView
     private lateinit var wifiHostInput: EditText
     private lateinit var wifiPortInput: EditText
@@ -810,7 +811,44 @@ class MainActivity : Activity() {
             } else {
                 BluetoothHidController.connect(this, prefs.hidDeviceAddress, prefs.hidDeviceName)
             }
-        }, LinearLayout.LayoutParams(-1, -2))
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+
+        val fixRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fixRow.addView(makeActionPill("BT Settings", false) {
+            try {
+                startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+            } catch (_: Exception) {
+                Toast.makeText(this, "Open Android Bluetooth Settings", Toast.LENGTH_SHORT).show()
+            }
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
+        fixRow.addView(makeActionPill("Reset HID", false) {
+            BluetoothHidController.ensureRegistered(this, forceReset = true)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        card.addView(fixRow, LinearLayout.LayoutParams(-1, -2))
+
+        hidFixTipCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(95, 190, 48, 66))
+                cornerRadius = dpF(10f)
+                setStroke(dp(1), Color.argb(180, 255, 140, 155))
+            }
+            addView(TextView(this@MainActivity).apply {
+                text = "FIX INSTANT DISCONNECT (3 STEPS)"
+                textSize = 9.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.rgb(255, 200, 206))
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "1. Unpair/Forget the TV in Phone BT Settings AND unpair phone on TV.\n2. Tap '1. Make Discoverable' here while HID is ready.\n3. On TV: Remotes & Accessories → Add accessory → pick this phone."
+                textSize = 10.5f
+                setTextColor(Color.rgb(255, 232, 235))
+                setPadding(0, dp(3), 0, 0)
+            })
+        }
+        card.addView(hidFixTipCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
         box.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         return box
@@ -1091,7 +1129,16 @@ class MainActivity : Activity() {
 
         hidDeviceTv.text = if (prefs.hidDeviceName.isNotBlank()) "Paired TV: ${prefs.hidDeviceName}" else "No TV Selected yet"
         hidStatusTv.text = "Status: ${BluetoothHidController.status}"
-        hidStatusTv.setTextColor(if (BluetoothHidController.isConnected()) Color.rgb(74, 240, 162) else Color.rgb(255, 195, 95))
+        hidStatusTv.setTextColor(
+            when {
+                BluetoothHidController.isConnected() -> Color.rgb(74, 240, 162)
+                BluetoothHidController.lastFailureNeedsRepair -> Color.rgb(255, 132, 148)
+                else -> Color.rgb(255, 195, 95)
+            }
+        )
+        if (::hidFixTipCard.isInitialized) {
+            hidFixTipCard.visibility = if (BluetoothHidController.lastFailureNeedsRepair) View.VISIBLE else View.GONE
+        }
 
         wifiStatusTv.text = "Status: ${RemoteTransportManager.wifiStatus}"
         wifiStatusTv.setTextColor(if (RemoteTransportManager.isWifiConnected()) Color.rgb(74, 240, 162) else Color.rgb(255, 195, 95))

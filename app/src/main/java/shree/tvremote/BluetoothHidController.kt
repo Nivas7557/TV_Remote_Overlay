@@ -110,11 +110,18 @@ object BluetoothHidController {
     private var connectedDevice: BluetoothDevice? = null
 
     @Volatile
+    private var lastCallback: BluetoothHidDevice.Callback? = null
+
+    @Volatile
     var status: String = "Idle (Not registered)"
         private set
 
     @Volatile
     var isRegistered: Boolean = false
+        private set
+
+    @Volatile
+    var lastFailureNeedsRepair: Boolean = false
         private set
 
     @Volatile
@@ -128,6 +135,29 @@ object BluetoothHidController {
     @Volatile
     private var pendingConnectAddress: String? = null
 
+    @Volatile
+    private var isProxyLoading: Boolean = false
+
+    @Volatile
+    private var isRegistering: Boolean = false
+
+    @Volatile
+    private var activeConnectAddress: String = ""
+
+    @Volatile
+    private var activeConnectName: String = ""
+
+    @Volatile
+    private var connectingStartedAtMs: Long = 0L
+
+    @Volatile
+    private var autoRetryUsed: Boolean = false
+
+    @Volatile
+    private var userRequestedDisconnect: Boolean = false
+
+    private var retryRunnable: Runnable? = null
+    private var delayedConnectRunnable: Runnable? = null
     private var onStatusChange: (() -> Unit)? = null
 
     fun setStatusCallback(callback: () -> Unit) {
@@ -137,6 +167,13 @@ object BluetoothHidController {
     private fun updateStatus(newStatus: String) {
         status = newStatus
         mainHandler.post { onStatusChange?.invoke() }
+    }
+
+    private fun cancelPendingTimers() {
+        retryRunnable?.let { mainHandler.removeCallbacks(it) }
+        retryRunnable = null
+        delayedConnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        delayedConnectRunnable = null
     }
 
     fun isSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
@@ -160,7 +197,7 @@ object BluetoothHidController {
     }
 
     @SuppressLint("MissingPermission")
-    fun ensureRegistered(ctx: Context, autoConnectAddress: String? = null) {
+    fun ensureRegistered(ctx: Context, autoConnectAddress: String? = null, forceReset: Boolean = false) {
         appContext = ctx.applicationContext
         if (!isSupported()) {
             updateStatus("Requires Android 9+ (API 28+)")
@@ -179,22 +216,47 @@ object BluetoothHidController {
 
         if (!autoConnectAddress.isNullOrBlank()) {
             pendingConnectAddress = autoConnectAddress
+            activeConnectAddress = autoConnectAddress
+        }
+
+        if (forceReset) {
+            cancelPendingTimers()
+            lastFailureNeedsRepair = false
+            val oldHid = hidDevice
+            if (oldHid != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                try { oldHid.unregisterApp() } catch (_: Exception) {}
+                isRegistered = false
+                isRegistering = false
+                connectedDevice = null
+                updateStatus("Re-registering Bluetooth HID...")
+                registerHidApp(oldHid, adapter)
+                return
+            }
         }
 
         val existing = hidDevice
-        if (existing != null && isRegistered) {
-            if (!pendingConnectAddress.isNullOrBlank()) {
-                connectInternal(adapter, pendingConnectAddress!!)
-            } else {
-                updateStatus(if (isConnected()) "Connected ($connectedTvName)" else "Ready • Pair or pick TV")
+        if (existing != null) {
+            if (isRegistered) {
+                if (!pendingConnectAddress.isNullOrBlank()) {
+                    connectInternal(adapter, pendingConnectAddress!!)
+                } else {
+                    updateStatus(if (isConnected()) "Connected ($connectedTvName)" else "Ready • Pair or pick TV")
+                }
+                return
+            }
+            if (!isRegistering) {
+                registerHidApp(existing, adapter)
             }
             return
         }
 
+        if (isProxyLoading) return
+        isProxyLoading = true
         updateStatus("Registering Bluetooth HID Remote...")
         try {
-            adapter.getProfileProxy(ctx.applicationContext, object : BluetoothProfile.ServiceListener {
+            val ok = adapter.getProfileProxy(ctx.applicationContext, object : BluetoothProfile.ServiceListener {
                 override fun onServiceConnected(profile: Int, proxy: BluetoothProfile?) {
+                    isProxyLoading = false
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
                     if (profile != BluetoothProfile.HID_DEVICE) return
                     val hid = proxy as? BluetoothHidDevice ?: return
@@ -203,17 +265,25 @@ object BluetoothHidController {
                 }
 
                 override fun onServiceDisconnected(profile: Int) {
+                    isProxyLoading = false
                     if (profile == BluetoothProfile.HID_DEVICE) {
+                        cancelPendingTimers()
                         hidDevice = null
                         connectedDevice = null
                         isRegistered = false
+                        isRegistering = false
                         connectedTvName = ""
                         connectedTvAddress = ""
                         updateStatus("HID profile disconnected")
                     }
                 }
             }, BluetoothProfile.HID_DEVICE)
+            if (!ok) {
+                isProxyLoading = false
+                updateStatus("HID profile unavailable on this phone")
+            }
         } catch (e: Exception) {
+            isProxyLoading = false
             updateStatus("HID init failed: ${e.message ?: "Retry"}")
         }
     }
@@ -221,61 +291,122 @@ object BluetoothHidController {
     @SuppressLint("MissingPermission")
     private fun registerHidApp(hid: BluetoothHidDevice, adapter: BluetoothAdapter) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+        if (isRegistering) return
+        isRegistering = true
+
         val sdp = BluetoothHidDeviceAppSdpSettings(
             "TV Remote Pro",
             "Universal Android TV Bluetooth Remote & Keyboard",
-            "TV Remote Simulator",
+            "TV Remote",
             BluetoothHidDevice.SUBCLASS1_COMBO,
             HID_REPORT_DESCRIPTOR
-        )
-        val qos = BluetoothHidDeviceAppQosSettings(
-            BluetoothHidDeviceAppQosSettings.SERVICE_BEST_EFFORT,
-            800, 9, 0, 11250, BluetoothHidDeviceAppQosSettings.MAX
         )
 
         val callback = object : BluetoothHidDevice.Callback() {
             override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
+                isRegistering = false
                 isRegistered = registered
                 if (registered) {
+                    lastFailureNeedsRepair = false
                     val target = pendingConnectAddress
                     if (!target.isNullOrBlank()) {
-                        connectInternal(adapter, target)
+                        // Give the local Bluetooth stack a brief settle window so SDP/L2CAP is ready
+                        updateStatus("HID ready • Connecting...")
+                        delayedConnectRunnable?.let { mainHandler.removeCallbacks(it) }
+                        val r = Runnable {
+                            if (isRegistered && !isConnected()) {
+                                connectInternal(adapter, target)
+                            }
+                        }
+                        delayedConnectRunnable = r
+                        mainHandler.postDelayed(r, 380L)
                     } else if (pluggedDevice != null) {
                         connectedDevice = pluggedDevice
                         connectedTvName = safeDeviceName(pluggedDevice)
                         connectedTvAddress = pluggedDevice.address
+                        activeConnectAddress = pluggedDevice.address
+                        activeConnectName = connectedTvName
                         updateStatus("Connected ($connectedTvName)")
                     } else {
-                        updateStatus("Ready • Tap Make Discoverable or Connect TV")
+                        updateStatus("Ready • Pair or pick TV")
                     }
                 } else {
+                    cancelPendingTimers()
                     connectedDevice = null
                     connectedTvName = ""
                     connectedTvAddress = ""
-                    updateStatus("Unregistered")
+                    updateStatus("HID released (tap Reset HID to re-enable)")
                 }
             }
 
             override fun onConnectionStateChanged(device: BluetoothDevice?, state: Int) {
+                val devName = if (device != null) safeDeviceName(device) else activeConnectName.ifBlank { "TV" }
+                val devAddr = device?.address.orEmpty()
                 when (state) {
                     BluetoothProfile.STATE_CONNECTED -> {
+                        cancelPendingTimers()
+                        autoRetryUsed = false
+                        lastFailureNeedsRepair = false
+                        userRequestedDisconnect = false
+                        connectingStartedAtMs = 0L
                         connectedDevice = device
-                        connectedTvName = if (device != null) safeDeviceName(device) else "Android TV"
-                        connectedTvAddress = device?.address.orEmpty()
+                        connectedTvName = devName
+                        connectedTvAddress = devAddr
+                        activeConnectAddress = devAddr
+                        activeConnectName = devName
                         pendingConnectAddress = null
                         updateStatus("Connected ($connectedTvName)")
                     }
                     BluetoothProfile.STATE_CONNECTING -> {
-                        val name = if (device != null) safeDeviceName(device) else "TV"
-                        updateStatus("Connecting to $name...")
+                        connectingStartedAtMs = System.currentTimeMillis()
+                        if (devAddr.isNotBlank()) activeConnectAddress = devAddr
+                        activeConnectName = devName
+                        updateStatus("Connecting to $devName...")
                     }
                     BluetoothProfile.STATE_DISCONNECTED -> {
-                        if (connectedDevice?.address == device?.address) {
+                        val wasConnecting = connectingStartedAtMs > 0L
+                        val elapsedMs = if (wasConnecting) System.currentTimeMillis() - connectingStartedAtMs else -1L
+                        connectingStartedAtMs = 0L
+                        val wasActive = connectedDevice?.address == devAddr || (connectedDevice == null && wasConnecting)
+                        if (connectedDevice?.address == devAddr) {
                             connectedDevice = null
                             connectedTvName = ""
                             connectedTvAddress = ""
                         }
-                        updateStatus(if (isRegistered) "Disconnected • Ready" else "Disconnected")
+
+                        if (userRequestedDisconnect) {
+                            userRequestedDisconnect = false
+                            autoRetryUsed = false
+                            pendingConnectAddress = null
+                            updateStatus(if (isRegistered) "Disconnected • Ready" else "Disconnected")
+                            return
+                        }
+
+                        if (wasConnecting && elapsedMs in 0..4500L && devAddr.isNotBlank() && !autoRetryUsed) {
+                            autoRetryUsed = true
+                            pendingConnectAddress = devAddr
+                            updateStatus("Retrying $devName (wake TV BT)...")
+                            retryRunnable?.let { mainHandler.removeCallbacks(it) }
+                            val r = Runnable {
+                                if (!isConnected() && isRegistered) {
+                                    connectInternal(adapter, devAddr)
+                                }
+                            }
+                            retryRunnable = r
+                            mainHandler.postDelayed(r, 950L)
+                            return
+                        }
+
+                        if (wasConnecting && elapsedMs in 0..5000L) {
+                            pendingConnectAddress = null
+                            lastFailureNeedsRepair = true
+                            updateStatus("$devName rejected HID • Unpair & re-pair while Discoverable")
+                        } else if (wasActive && isRegistered) {
+                            pendingConnectAddress = null
+                            updateStatus("Disconnected from $devName • Tap Connect")
+                        } else {
+                            updateStatus(if (isRegistered) "Disconnected • Ready" else "Disconnected")
+                        }
                     }
                 }
             }
@@ -298,10 +429,17 @@ object BluetoothHidController {
                 } catch (_: Exception) {}
             }
         }
+        lastCallback = callback
 
         try {
-            hid.registerApp(sdp, null, qos, btExecutor, callback)
+            // Use null inQos/outQos so Android TV / PC / ColorOS stacks negotiate default L2CAP HID latency cleanly.
+            val started = hid.registerApp(sdp, null, null, btExecutor, callback)
+            if (!started) {
+                isRegistering = false
+                updateStatus("HID register failed • Close other remote apps & tap Reset HID")
+            }
         } catch (e: Exception) {
+            isRegistering = false
             updateStatus("Register failed: ${e.message ?: "Check BT"}")
         }
     }
@@ -320,8 +458,13 @@ object BluetoothHidController {
             updateStatus("Bluetooth permission required")
             return
         }
-        connectedTvName = name
-        connectedTvAddress = address
+        cancelPendingTimers()
+        userRequestedDisconnect = false
+        autoRetryUsed = false
+        lastFailureNeedsRepair = false
+        activeConnectAddress = address
+        activeConnectName = name
+        pendingConnectAddress = address
         ensureRegistered(ctx, autoConnectAddress = address)
     }
 
@@ -331,14 +474,49 @@ object BluetoothHidController {
         val hid = hidDevice ?: return
         try {
             val device = adapter.getRemoteDevice(address)
-            connectedTvName = safeDeviceName(device)
-            connectedTvAddress = device.address
-            updateStatus("Connecting to $connectedTvName...")
+            val name = safeDeviceName(device)
+            activeConnectAddress = device.address
+            activeConnectName = name
+
+            if (device.bondState != BluetoothDevice.BOND_BONDED) {
+                pendingConnectAddress = null
+                lastFailureNeedsRepair = true
+                updateStatus("$name is not paired • Tap 1. Make Discoverable & pair on TV")
+                return
+            }
+
+            when (hid.getConnectionState(device)) {
+                BluetoothProfile.STATE_CONNECTED -> {
+                    connectedDevice = device
+                    connectedTvName = name
+                    connectedTvAddress = device.address
+                    pendingConnectAddress = null
+                    lastFailureNeedsRepair = false
+                    updateStatus("Connected ($name)")
+                    return
+                }
+                BluetoothProfile.STATE_CONNECTING -> {
+                    updateStatus("Connecting to $name...")
+                    return
+                }
+            }
+
+            // Active BT discovery can cause immediate L2CAP HID disconnects on many phones.
+            try { adapter.cancelDiscovery() } catch (_: SecurityException) {}
+
+            connectingStartedAtMs = System.currentTimeMillis()
+            updateStatus("Connecting to $name...")
             val ok = hid.connect(device)
             if (!ok) {
-                updateStatus("Pair from TV Bluetooth settings or retry")
+                connectingStartedAtMs = 0L
+                pendingConnectAddress = null
+                lastFailureNeedsRepair = true
+                updateStatus("Connect refused • Unpair & re-pair $name from TV Settings")
             }
         } catch (e: Exception) {
+            connectingStartedAtMs = 0L
+            pendingConnectAddress = null
+            lastFailureNeedsRepair = true
             updateStatus("Connect failed: ${e.message ?: "Check TV"}")
         }
     }
@@ -346,6 +524,10 @@ object BluetoothHidController {
     @SuppressLint("MissingPermission")
     fun disconnect() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+        cancelPendingTimers()
+        userRequestedDisconnect = true
+        pendingConnectAddress = null
+        connectingStartedAtMs = 0L
         val hid = hidDevice ?: return
         val dev = connectedDevice
         if (dev != null) {
@@ -364,8 +546,8 @@ object BluetoothHidController {
         if (!isSupported()) return false
         if (!isConnected()) {
             val ctx = appContext
-            if (ctx != null && connectedTvAddress.isNotBlank()) {
-                ensureRegistered(ctx, connectedTvAddress)
+            if (ctx != null && !userRequestedDisconnect && !lastFailureNeedsRepair && activeConnectAddress.isNotBlank()) {
+                ensureRegistered(ctx, activeConnectAddress)
             }
             return false
         }
