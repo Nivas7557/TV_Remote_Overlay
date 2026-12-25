@@ -9,12 +9,18 @@ import android.bluetooth.BluetoothHidDevice
 import android.bluetooth.BluetoothHidDeviceAppSdpSettings
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.le.AdvertiseCallback
+import android.bluetooth.le.AdvertiseData
+import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelUuid
 import android.view.KeyEvent
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -267,7 +273,55 @@ object BluetoothHidController {
         mainHandler.post { onStatusChange?.invoke() }
     }
 
+    private val HID_SERVICE_UUID = UUID.fromString("00001812-0000-1000-8000-00805F9B34FB")
+
+    @Volatile
+    private var bleAdvertiseCallback: AdvertiseCallback? = null
+
+    @SuppressLint("MissingPermission")
+    fun startBleAdvertising(ctx: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !hasAdvertisePermission(ctx)) return
+        val bm = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = bm?.adapter ?: return
+        if (!adapter.isEnabled) return
+        val advertiser = adapter.bluetoothLeAdvertiser ?: return
+        stopBleAdvertising()
+
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .setConnectable(true)
+            .setTimeout(180000)
+            .build()
+
+        val data = AdvertiseData.Builder()
+            .setIncludeDeviceName(true)
+            .addServiceUuid(ParcelUuid(HID_SERVICE_UUID))
+            .build()
+
+        val cb = object : AdvertiseCallback() {
+            override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {}
+            override fun onStartFailure(errorCode: Int) {}
+        }
+        bleAdvertiseCallback = cb
+        try {
+            advertiser.startAdvertising(settings, data, cb)
+        } catch (_: Exception) {}
+    }
+
+    @SuppressLint("MissingPermission")
+    fun stopBleAdvertising() {
+        val cb = bleAdvertiseCallback ?: return
+        bleAdvertiseCallback = null
+        val bm = appContext?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val advertiser = bm?.adapter?.bluetoothLeAdvertiser
+        try {
+            advertiser?.stopAdvertising(cb)
+        } catch (_: Exception) {}
+    }
+
     private fun cancelPendingTimers() {
+        stopBleAdvertising()
         retryRunnable?.let { mainHandler.removeCallbacks(it) }
         retryRunnable = null
         delayedConnectRunnable?.let { mainHandler.removeCallbacks(it) }

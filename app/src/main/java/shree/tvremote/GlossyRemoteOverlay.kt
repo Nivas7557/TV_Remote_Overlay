@@ -187,8 +187,13 @@ class GlossyRemoteOverlay(
         }
         devicePillView?.let { pill ->
             val info = getConnectionSummary()
-            val dotColor = if (info.isActive) Color.rgb(74, 240, 162) else Color.rgb(255, 184, 96)
-            pill.text = "● ${info.shortPill}"
+            val dotColor = when {
+                info.mode == RemoteTransportManager.ConnectionMode.BT_AUDIO_CONFLICT -> Color.rgb(251, 191, 36)
+                info.isActive -> Color.rgb(74, 240, 162)
+                else -> Color.rgb(255, 184, 96)
+            }
+            val prefix = if (info.mode == RemoteTransportManager.ConnectionMode.BT_AUDIO_CONFLICT) "⚠" else "●"
+            pill.text = "$prefix ${info.shortPill}"
             pill.setTextColor(dotColor)
         }
     }
@@ -686,16 +691,25 @@ class GlossyRemoteOverlay(
     private fun refreshCollapsedPill() {
         val pill = rootView?.getChildAt(0) as? TextView ?: return
         val info = getConnectionSummary()
-        pill.text = if (info.isActive) "📺 ${info.shortPill}" else "📺 TV Remote"
+        pill.text = when {
+            info.mode == RemoteTransportManager.ConnectionMode.BT_AUDIO_CONFLICT -> "⚠ Audio Only"
+            info.isActive -> "📺 ${info.shortPill}"
+            else -> "📺 TV Remote"
+        }
         pill.alpha = activeViewAlpha()
-        (pill.background as? GradientDrawable)?.setStroke(dpI(2), modeAccentColor())
+        val strokeCol = if (info.isActive || info.mode == RemoteTransportManager.ConnectionMode.BT_AUDIO_CONFLICT) info.badgeColor else modeAccentColor()
+        (pill.background as? GradientDrawable)?.setStroke(dpI(2), strokeCol)
     }
 
     private fun buildCollapsedPill(): View {
         val info = getConnectionSummary()
-        val accent = modeAccentColor()
+        val strokeCol = if (info.isActive || info.mode == RemoteTransportManager.ConnectionMode.BT_AUDIO_CONFLICT) info.badgeColor else modeAccentColor()
         val pill = TextView(ctx).apply {
-            text = if (info.isActive) "📺 ${info.shortPill}" else "📺 TV Remote"
+            text = when {
+                info.mode == RemoteTransportManager.ConnectionMode.BT_AUDIO_CONFLICT -> "⚠ Audio Only"
+                info.isActive -> "📺 ${info.shortPill}"
+                else -> "📺 TV Remote"
+            }
             applyFixedDp(this, 12f)
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -710,7 +724,7 @@ class GlossyRemoteOverlay(
                 intArrayOf(Color.rgb(30, 42, 92), Color.rgb(14, 20, 46))
             ).apply {
                 cornerRadius = dp(22f)
-                setStroke(dpI(2), if (info.isActive) accent else Color.argb(175, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                setStroke(dpI(2), strokeCol)
             }
         }
         attachDragOrClickListener(pill, onClick = { onToggleCollapse() })

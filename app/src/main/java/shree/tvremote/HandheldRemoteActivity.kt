@@ -1714,9 +1714,25 @@ class HandheldRemoteActivity : Activity() {
         val summary = RemoteTransportManager.getConnectionSummary(this, prefs)
         statusTv.text = "● ${summary.fullBanner}"
         statusTv.setTextColor(
-            if (summary.isActive) Color.rgb(74, 240, 162)
-            else Color.rgb(255, 195, 95)
+            when (summary.mode) {
+                RemoteTransportManager.ConnectionMode.BT_AUDIO_CONFLICT -> Color.rgb(251, 191, 36)
+                RemoteTransportManager.ConnectionMode.WIFI_NATIVE_V2,
+                RemoteTransportManager.ConnectionMode.WIFI_BRIDGE_V2,
+                RemoteTransportManager.ConnectionMode.BT_HID_INPUT,
+                RemoteTransportManager.ConnectionMode.MOBILE_TEST -> if (summary.isActive) Color.rgb(74, 240, 162) else Color.rgb(255, 195, 95)
+                else -> Color.rgb(255, 195, 95)
+            }
         )
+        modeBadgeTv?.let { mb ->
+            val col = summary.badgeColor
+            mb.text = summary.modeBadge.ifBlank { modeBadgeLabel() }
+            mb.setTextColor(col)
+            mb.background = GradientDrawable().apply {
+                setColor(Color.argb(46, Color.red(col), Color.green(col), Color.blue(col)))
+                cornerRadius = dpF(7f)
+                setStroke(dp(1), Color.argb(175, Color.red(col), Color.green(col), Color.blue(col)))
+            }
+        }
         disconnectBtn.visibility = if (RemoteTransportManager.isExternalConnected(prefs.engineMode)) {
             View.VISIBLE
         } else {

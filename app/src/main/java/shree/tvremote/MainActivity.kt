@@ -169,6 +169,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        BluetoothHidController.stopBleAdvertising()
         RemoteTransportManager.removeStatusListener(transportStatusListener)
     }
 
@@ -1360,7 +1361,30 @@ class MainActivity : Activity() {
     private fun refreshConnectionStatuses() {
         val summary = RemoteTransportManager.getConnectionSummary(this, prefs)
         connectedDeviceTv.text = "● ${summary.fullBanner}"
-        connectedDeviceTv.setTextColor(if (summary.isActive) Color.rgb(74, 240, 162) else Color.rgb(255, 195, 95))
+        connectedDeviceTv.setTextColor(
+            when (summary.mode) {
+                RemoteTransportManager.ConnectionMode.BT_AUDIO_CONFLICT -> Color.rgb(251, 191, 36)
+                RemoteTransportManager.ConnectionMode.WIFI_NATIVE_V2,
+                RemoteTransportManager.ConnectionMode.WIFI_BRIDGE_V2,
+                RemoteTransportManager.ConnectionMode.BT_HID_INPUT,
+                RemoteTransportManager.ConnectionMode.MOBILE_TEST -> if (summary.isActive) Color.rgb(74, 240, 162) else Color.rgb(255, 195, 95)
+                else -> Color.rgb(255, 195, 95)
+            }
+        )
+        val col = summary.badgeColor
+        heroModeTagTv.text = summary.modeBadge.ifBlank {
+            when (prefs.engineMode) {
+                RemotePrefs.ENGINE_UNIVERSAL_HID -> "UNIVERSAL BT HID"
+                RemotePrefs.ENGINE_WIFI -> "WI-FI TV BRIDGE"
+                else -> "MOBILE TEST MODE"
+            }
+        }
+        heroModeTagTv.setTextColor(col)
+        heroModeTagTv.background = GradientDrawable().apply {
+            setColor(Color.argb(46, Color.red(col), Color.green(col), Color.blue(col)))
+            cornerRadius = dpF(7f)
+            setStroke(dp(1), Color.argb(165, Color.red(col), Color.green(col), Color.blue(col)))
+        }
         disconnectTvBtn.visibility = if (RemoteTransportManager.isExternalConnected(prefs.engineMode)) View.VISIBLE else View.GONE
 
         hidDeviceTv.text = if (prefs.hidDeviceName.isNotBlank()) "Paired TV: ${prefs.hidDeviceName}" else "No TV Selected yet"
@@ -1466,12 +1490,13 @@ class MainActivity : Activity() {
             return
         }
         BluetoothHidController.ensureRegistered(this)
+        BluetoothHidController.startBleAdvertising(this)
         val discoverIntent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
             putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 180)
         }
         try {
             startActivity(discoverIntent)
-            Toast.makeText(this, "On your TV: Remotes & Accessories → Add accessory → pick this phone!", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "BLE HID + Bluetooth discoverable active (3 mins). On TV: Remotes & Accessories → Add accessory → pick this phone!", Toast.LENGTH_LONG).show()
         } catch (e: Exception) {
             Toast.makeText(this, "Enable Bluetooth first: ${e.message ?: "Error"}", Toast.LENGTH_LONG).show()
         }

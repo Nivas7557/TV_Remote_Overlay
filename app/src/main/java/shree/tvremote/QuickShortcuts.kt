@@ -7,6 +7,8 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
@@ -148,17 +150,26 @@ object QuickShortcuts {
     }
 
     fun launch(ctx: Context, prefs: RemotePrefs, shortcut: QuickShortcut, showToast: Boolean = true) {
-        val msg = when (prefs.engineMode) {
-            RemotePrefs.ENGINE_WIFI -> {
+        val msg = when {
+            AndroidTvRemoteV2.isConnected() -> {
+                RemoteTransportManager.sendWifiLaunchApp(prefs, shortcut.tvPackage, shortcut.label)
+                "Opening ${shortcut.label} on TV..."
+            }
+            prefs.engineMode == RemotePrefs.ENGINE_WIFI -> {
                 if (prefs.wifiHost.isBlank()) {
                     "Set TV IP in Wi-Fi TV tab to launch ${shortcut.label}"
                 } else {
                     RemoteTransportManager.sendWifiLaunchApp(prefs, shortcut.tvPackage, shortcut.label)
-                    "Launching ${shortcut.label} on TV..."
+                    "Opening ${shortcut.label} on TV..."
                 }
             }
-            RemotePrefs.ENGINE_UNIVERSAL_HID -> {
-                "BT HID sends keys only — switch to Wi-Fi TV to launch ${shortcut.label} on TV"
+            prefs.engineMode == RemotePrefs.ENGINE_UNIVERSAL_HID -> {
+                if (RemoteTransportManager.isWifiConnected()) {
+                    RemoteTransportManager.sendWifiLaunchApp(prefs, shortcut.tvPackage, shortcut.label)
+                    "Opening ${shortcut.label} on TV..."
+                } else {
+                    "BT HID sends keys only — connect Wi-Fi TV to launch ${shortcut.label} on TV"
+                }
             }
             else -> {
                 RemoteTransportManager.sendBroadcastLaunchApp(ctx, prefs.targetPackage, shortcut.tvPackage, shortcut.label)
@@ -252,14 +263,14 @@ object QuickShortcuts {
             swatchViews.add(swatch)
             colorPreviewRow.addView(swatch, LinearLayout.LayoutParams(dp(28), dp(28)).apply { rightMargin = dp(6) })
         }
-        refreshSwatches()
-
         val wifiConnected = RemoteTransportManager.isWifiConnected()
+        val isNativeAtv = AndroidTvRemoteV2.isConnected() || (wifiConnected && RemoteTransportManager.isNativeAtvPort(prefs.wifiPort))
         val modeNote = TextView(activity).apply {
             text = when {
+                isNativeAtv -> "Android TV Native connected: Pick from TV Presets below or enter an app name. Opens directly on TV!"
                 wifiConnected -> "Wi-Fi TV connected: tap 'Pick TV App' to load apps directly from ${RemoteTransportManager.connectedTvName.ifBlank { "your TV" }}."
                 prefs.engineMode == RemotePrefs.ENGINE_UNIVERSAL_HID ->
-                    "Note: Bluetooth HID can't read the TV's app list. Pick from TV Presets (or connect Wi-Fi TV mode to browse real TV apps)."
+                    "Note: Bluetooth HID sends keys only. Pick from TV Presets or switch to Wi-Fi TV mode to launch apps."
                 else -> "Pick a TV Preset for smart TVs, or pick a Phone App for local testing."
             }
             textSize = 10.5f
@@ -283,7 +294,7 @@ object QuickShortcuts {
                 cornerRadius = dp(10).toFloat()
             }
             setOnClickListener {
-                showSearchablePresetPicker(activity) { p ->
+                showSearchablePresetPicker(activity, if (isNativeAtv) "Android TV Apps (Native)" else "TV Streaming Presets") { p ->
                     labelInput.setText(p.label)
                     tvPkgInput.setText(p.tvPackage)
                     mobPkgInput.setText(if (p.mobilePackage != p.tvPackage) p.mobilePackage else "")
@@ -294,7 +305,11 @@ object QuickShortcuts {
             }
         }
         val installedBtn = TextView(activity).apply {
-            text = if (wifiConnected) "Pick TV App" else "Phone App"
+            text = when {
+                isNativeAtv -> "Pick TV App"
+                wifiConnected -> "Bridge TV Apps"
+                else -> "Phone App"
+            }
             textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
@@ -305,12 +320,16 @@ object QuickShortcuts {
                 cornerRadius = dp(10).toFloat()
             }
             setOnClickListener {
-                if (RemoteTransportManager.isWifiConnected()) {
+                if (wifiConnected) {
                     showRemoteTvAppPicker(activity, prefs) { appLabel, pkgName ->
                         labelInput.setText(appLabel)
                         tvPkgInput.setText(pkgName)
                         mobPkgInput.setText("")
                         selectedBadge = deriveBadge(appLabel)
+                        PRESET_SHORTCUTS.firstOrNull { it.tvPackage.equals(pkgName, ignoreCase = true) || it.label.equals(appLabel, ignoreCase = true) }?.let { matched ->
+                            selectedColor = matched.color
+                            refreshSwatches()
+                        }
                     }
                 } else {
                     showInstalledAppPicker(activity) { appLabel, pkgName ->
@@ -412,12 +431,31 @@ object QuickShortcuts {
             .show()
     }
 
-    private fun showSearchablePresetPicker(activity: Activity, onPicked: (QuickShortcut) -> Unit) {
-        val entries = PRESET_SHORTCUTS.map { "${it.label}\n${it.tvPackage}" to it }
-        showSearchableListDialog(activity, "TV Streaming Presets", entries) { onPicked(it) }
+    private fun showSearchablePresetPicker(activity: Activity, title: String = "TV Streaming Presets", onPicked: (QuickShortcut) -> Unit) {
+        val entries = PRESET_SHORTCUTS.map { "${it.label}\n${it.tvPackage}" to it } + listOf(
+            "+ Custom TV App / URL\nEnter any package name or deep link" to QuickShortcut(
+                id = "custom_${System.currentTimeMillis()}",
+                label = "",
+                shortBadge = "",
+                tvPackage = "",
+                mobilePackage = "",
+                color = COLOR_PALETTE[1].second
+            )
+        )
+        showSearchableListDialog(activity, title, entries) { onPicked(it) }
     }
 
     private fun showRemoteTvAppPicker(activity: Activity, prefs: RemotePrefs, onPicked: (String, String) -> Unit) {
+        val isNativeAtv = AndroidTvRemoteV2.isConnected() || RemoteTransportManager.isNativeAtvPort(prefs.wifiPort)
+        if (isNativeAtv) {
+            // Android TV Native (port 6466) doesn't expose OS package manager list over network.
+            // Immediately show the 24+ curated Android TV apps with search!
+            showSearchablePresetPicker(activity, "Android TV Apps (Native)") { p ->
+                onPicked(p.label, p.tvPackage)
+            }
+            return
+        }
+
         val tvLabel = RemoteTransportManager.connectedTvName.ifBlank { "TV" }
         val cached = RemoteTransportManager.tvInstalledApps
         if (cached.isNotEmpty()) {
@@ -432,17 +470,26 @@ object QuickShortcuts {
             .setTitle("Loading TV Apps...")
             .setMessage("Requesting installed apps from $tvLabel over Wi-Fi.\n\nIf this stays empty, update TvRemoteBridge.kt on your TV app.")
             .setNegativeButton("Use Presets") { _, _ ->
-                showSearchablePresetPicker(activity) { p -> onPicked(p.label, p.tvPackage) }
+                showSearchablePresetPicker(activity, "TV Streaming Presets") { p -> onPicked(p.label, p.tvPackage) }
             }
             .setNeutralButton("Cancel", null)
             .create()
 
         var listener: ((List<Pair<String, String>>) -> Unit)? = null
+        val handler = Handler(Looper.getMainLooper())
+        val timeoutRunnable = Runnable {
+            if (waitDialog.isShowing) {
+                waitDialog.dismiss()
+                Toast.makeText(activity, "TV Bridge timeout — showing TV app presets", Toast.LENGTH_SHORT).show()
+                showSearchablePresetPicker(activity, "TV Streaming Presets") { p -> onPicked(p.label, p.tvPackage) }
+            }
+        }
         listener = { apps ->
+            handler.removeCallbacks(timeoutRunnable)
             listener?.let { RemoteTransportManager.removeTvAppsListener(it) }
             if (waitDialog.isShowing) waitDialog.dismiss()
             if (apps.isEmpty()) {
-                Toast.makeText(activity, "No TV apps returned — update TvRemoteBridge.kt on TV", Toast.LENGTH_LONG).show()
+                showSearchablePresetPicker(activity, "TV Streaming Presets") { p -> onPicked(p.label, p.tvPackage) }
             } else {
                 val entries = apps.map { "${it.first}\n${it.second}" to it }
                 showSearchableListDialog(activity, "TV Apps ($tvLabel)", entries) { (label, pkg) ->
@@ -451,8 +498,10 @@ object QuickShortcuts {
             }
         }
         waitDialog.setOnDismissListener {
+            handler.removeCallbacks(timeoutRunnable)
             listener?.let { RemoteTransportManager.removeTvAppsListener(it) }
         }
+        handler.postDelayed(timeoutRunnable, 2500L)
         RemoteTransportManager.addTvAppsListener(listener)
         waitDialog.show()
         RemoteTransportManager.requestWifiAppList(prefs)

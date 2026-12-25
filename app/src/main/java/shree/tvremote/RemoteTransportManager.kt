@@ -2,6 +2,7 @@ package shree.tvremote
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -192,37 +193,87 @@ object RemoteTransportManager {
         }
     }
 
+    enum class ConnectionMode {
+        WIFI_NATIVE_V2,
+        WIFI_BRIDGE_V2,
+        BT_HID_INPUT,
+        BT_AUDIO_CONFLICT,
+        MOBILE_TEST,
+        DISCONNECTED
+    }
+
     data class ConnectionSummary(
         val isActive: Boolean,
         val shortPill: String,
-        val fullBanner: String
+        val fullBanner: String,
+        val mode: ConnectionMode = ConnectionMode.DISCONNECTED,
+        val modeBadge: String = "",
+        val badgeColor: Int = Color.WHITE
     )
 
     fun getConnectionSummary(ctx: Context, prefs: RemotePrefs): ConnectionSummary {
+        val hasAudioConflict = BluetoothHidController.isA2dpAudioConflict
         return when (prefs.engineMode) {
             RemotePrefs.ENGINE_UNIVERSAL_HID -> {
-                if (isHidConnected()) {
+                if (hasAudioConflict) {
+                    val label = BluetoothHidController.connectedTvName.ifBlank { prefs.hidDeviceName.ifBlank { "TV" } }
+                    ConnectionSummary(
+                        isActive = false,
+                        shortPill = "BT Audio ⚠",
+                        fullBanner = "⚠ TV linked as Media Audio speaker (phone sound on TV) • Need BT HID Remote",
+                        mode = ConnectionMode.BT_AUDIO_CONFLICT,
+                        modeBadge = "BT AUDIO ONLY (A2DP)",
+                        badgeColor = Color.rgb(245, 158, 11)
+                    )
+                } else if (isHidConnected()) {
                     val label = BluetoothHidController.connectedTvName.ifBlank {
                         prefs.hidDeviceName.ifBlank { "Universal TV" }
                     }
-                    val conflictTag = if (BluetoothHidController.isA2dpAudioConflict) " • Audio Conflict" else ""
                     val tx = BluetoothHidController.txPacketCount
                     val txTag = if (tx > 0) " • TX:$tx" else ""
-                    ConnectionSummary(true, label, "Connected: $label • 3-in-1 BT HID$txTag$conflictTag")
+                    ConnectionSummary(
+                        isActive = true,
+                        shortPill = label,
+                        fullBanner = "Connected: $label • 3-in-1 BT HID (Input Remote)$txTag",
+                        mode = ConnectionMode.BT_HID_INPUT,
+                        modeBadge = "BT HID (INPUT REMOTE)",
+                        badgeColor = Color.rgb(167, 139, 250)
+                    )
                 } else {
                     val target = prefs.hidDeviceName.ifBlank { "No TV paired" }
-                    ConnectionSummary(false, "TV: Off", "Universal TV ($target): ${BluetoothHidController.status}")
+                    ConnectionSummary(
+                        isActive = false,
+                        shortPill = "TV: Off",
+                        fullBanner = "Universal TV ($target): ${BluetoothHidController.status}",
+                        mode = ConnectionMode.DISCONNECTED,
+                        modeBadge = "OFFLINE",
+                        badgeColor = Color.rgb(156, 163, 175)
+                    )
                 }
             }
             RemotePrefs.ENGINE_WIFI -> {
                 if (AndroidTvRemoteV2.isConnected()) {
                     val host = AndroidTvRemoteV2.connectedHost.ifBlank { prefs.wifiHost }
                     val lat = if (AndroidTvRemoteV2.pingMs >= 0) " • ${AndroidTvRemoteV2.pingMs}ms" else ""
-                    ConnectionSummary(true, "Android TV", "Connected: Android TV ($host:6466)$lat • Native TV v2")
+                    ConnectionSummary(
+                        isActive = true,
+                        shortPill = "Android TV",
+                        fullBanner = "Connected: Android TV ($host:6466)$lat • Native TV v2 (Zero TV App)",
+                        mode = ConnectionMode.WIFI_NATIVE_V2,
+                        modeBadge = "WI-FI (NATIVE TV v2)",
+                        badgeColor = Color.rgb(0, 229, 255)
+                    )
                 } else if (isWifiConnected()) {
                     val label = connectedTvName.ifBlank { prefs.wifiHost }
                     val lat = if (wifiPingMs >= 0) " • ${wifiPingMs}ms" else ""
-                    ConnectionSummary(true, label, "Connected: $label (${prefs.wifiHost}:${prefs.wifiPort})$lat • Wi-Fi")
+                    ConnectionSummary(
+                        isActive = true,
+                        shortPill = label,
+                        fullBanner = "Connected: $label (${prefs.wifiHost}:${prefs.wifiPort})$lat • Wi-Fi Bridge",
+                        mode = ConnectionMode.WIFI_BRIDGE_V2,
+                        modeBadge = "WI-FI (BRIDGE v2)",
+                        badgeColor = Color.rgb(0, 229, 255)
+                    )
                 } else {
                     val target = if (prefs.wifiHost.isNotBlank()) "${prefs.wifiHost}:${prefs.wifiPort}" else "No TV IP"
                     val st = if (isNativeAtvPort(prefs.wifiPort) || AndroidTvRemoteV2.isPairingActive) {
@@ -230,7 +281,14 @@ object RemoteTransportManager {
                     } else {
                         wifiStatus
                     }
-                    ConnectionSummary(false, "Wi-Fi: Off", "Wi-Fi TV: $st ($target)")
+                    ConnectionSummary(
+                        isActive = false,
+                        shortPill = "Wi-Fi: Off",
+                        fullBanner = "Wi-Fi TV: $st ($target)",
+                        mode = ConnectionMode.DISCONNECTED,
+                        modeBadge = "OFFLINE",
+                        badgeColor = Color.rgb(156, 163, 175)
+                    )
                 }
             }
             else -> {
@@ -245,7 +303,14 @@ object RemoteTransportManager {
                         prefs.targetPackage
                     }
                 }
-                ConnectionSummary(true, targetName, "Mobile Test • Target: $targetName")
+                ConnectionSummary(
+                    isActive = true,
+                    shortPill = targetName,
+                    fullBanner = "Mobile Test • Target: $targetName",
+                    mode = ConnectionMode.MOBILE_TEST,
+                    modeBadge = "MOBILE TEST",
+                    badgeColor = Color.rgb(52, 211, 153)
+                )
             }
         }
     }
@@ -730,6 +795,12 @@ object RemoteTransportManager {
 
             // Collect ARP table entries (direct Hotspot clients) + active IPv4 subnet prefixes
             val targetHosts = linkedSetOf<String>()
+            RemotePrefs(appCtx).getSavedWifiTvs().forEach { saved ->
+                if (saved.host.isNotBlank()) targetHosts.add(saved.host.trim())
+            }
+            if (activeWifiHost.isNotBlank()) targetHosts.add(activeWifiHost.trim())
+            targetHosts.add("10.67.130.1")
+            targetHosts.add("192.168.43.1")
             try {
                 val arp = File("/proc/net/arp")
                 if (arp.exists() && arp.canRead()) {
@@ -757,7 +828,10 @@ object RemoteTransportManager {
                                 ownIps.add(ip)
                                 val lastDot = ip.lastIndexOf('.')
                                 if (lastDot > 0) {
-                                    prefixes.add(ip.substring(0, lastDot + 1))
+                                    val prefix = ip.substring(0, lastDot + 1)
+                                    prefixes.add(prefix)
+                                    targetHosts.add("${prefix}1")
+                                    for (i in 2..15) targetHosts.add("$prefix$i")
                                 }
                             }
                         }

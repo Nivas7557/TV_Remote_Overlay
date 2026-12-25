@@ -167,10 +167,20 @@ class RemoteAccessibilityService : AccessibilityService() {
         overlay.hide()
     }
 
-    private fun currentEngineBadge(): Pair<String, Int> = when (prefs.engineMode) {
-        RemotePrefs.ENGINE_UNIVERSAL_HID -> "TV" to Color.rgb(175, 165, 255)
-        RemotePrefs.ENGINE_WIFI -> "WIFI" to Color.rgb(92, 225, 255)
-        else -> "TEST" to Color.rgb(88, 245, 165)
+    private fun currentEngineBadge(): Pair<String, Int> {
+        val summary = RemoteTransportManager.getConnectionSummary(this, prefs)
+        return when (summary.mode) {
+            RemoteTransportManager.ConnectionMode.BT_AUDIO_CONFLICT -> "AUDIO" to Color.rgb(245, 158, 11)
+            RemoteTransportManager.ConnectionMode.WIFI_NATIVE_V2 -> "ATV v2" to Color.rgb(0, 229, 255)
+            RemoteTransportManager.ConnectionMode.WIFI_BRIDGE_V2 -> "WIFI" to Color.rgb(0, 229, 255)
+            RemoteTransportManager.ConnectionMode.BT_HID_INPUT -> "BT HID" to Color.rgb(167, 139, 250)
+            RemoteTransportManager.ConnectionMode.MOBILE_TEST -> "TEST" to Color.rgb(52, 211, 153)
+            RemoteTransportManager.ConnectionMode.DISCONNECTED -> when (prefs.engineMode) {
+                RemotePrefs.ENGINE_UNIVERSAL_HID -> "TV" to Color.rgb(175, 165, 255)
+                RemotePrefs.ENGINE_WIFI -> "WIFI" to Color.rgb(92, 225, 255)
+                else -> "TEST" to Color.rgb(88, 245, 165)
+            }
+        }
     }
 
     private fun resolveForegroundAppPackage(): String {

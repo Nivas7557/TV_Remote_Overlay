@@ -552,20 +552,86 @@ object AndroidTvRemoteV2 {
         return true
     }
 
+    fun packageToAppLink(appPackageOrUrl: String): String {
+        val trimmed = appPackageOrUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://") || trimmed.startsWith("intent:") || trimmed.contains("://")) {
+            return trimmed
+        }
+        val lower = trimmed.lowercase()
+        return when {
+            lower.contains("youtube") || lower == "com.teamsmart.videomanager.tv" ->
+                "https://www.youtube.com"
+            lower.contains("netflix") ->
+                "https://www.netflix.com/title"
+            lower.contains("prime") || lower.contains("amazonvideo") || lower.contains("avod") ->
+                "https://app.primevideo.com"
+            lower.contains("hotstar") || lower.contains("disneyplus") ->
+                "https://www.hotstar.com"
+            lower.contains("jiocinema") || lower == "com.jio.media.ondemand" ->
+                "https://www.jiocinema.com"
+            lower.contains("aha") || lower == "ahaflix.tv" ->
+                "https://www.aha.video"
+            lower.contains("zee5") || lower.contains("graymatrix") ->
+                "https://www.zee5.com"
+            lower.contains("sonyliv") ->
+                "https://www.sonyliv.com"
+            lower.contains("sunnxt") ->
+                "https://www.sunnxt.net"
+            lower.contains("spotify") ->
+                "spotify://"
+            lower.contains("vending") || lower.contains("playstore") ->
+                "https://play.google.com/store/apps"
+            lower.contains("appletv") ->
+                "https://tv.apple.com"
+            lower.contains("mxplayer") || lower.contains("mxtech") ->
+                "https://www.mxplayer.in"
+            lower.contains("vlc") || lower.contains("videolan") ->
+                "vlc://"
+            lower.contains("kodi") || lower.contains("xbmc") ->
+                "kodi://"
+            lower.contains("jioplay") || lower.contains("jiotv") ->
+                "https://www.jiotv.com"
+            lower.contains("airtel") || lower.contains("xstream") ->
+                "https://www.airtelxstream.in"
+            lower.contains("discovery") ->
+                "https://www.discoveryplus.in"
+            lower.contains("fancode") ->
+                "https://www.fancode.com"
+            lower.contains("tvbro") || lower.contains("phlox") ->
+                "https://www.google.com"
+            lower.contains("plex") ->
+                "plex://"
+            lower.contains("crunchyroll") ->
+                "https://www.crunchyroll.com"
+            else ->
+                "intent:#Intent;package=$trimmed;action=android.intent.action.MAIN;category=android.intent.category.LEANBACK_LAUNCHER;end"
+        }
+    }
+
     fun sendAppLink(appPackageOrUrl: String): Boolean {
         val out = remoteOut ?: return false
         if (remoteSocket?.isClosed == true || appPackageOrUrl.isBlank()) return false
-        val link = when {
-            appPackageOrUrl.contains("://") -> appPackageOrUrl.trim()
-            else -> "market://launch?id=${appPackageOrUrl.trim()}"
-        }
+        val link = packageToAppLink(appPackageOrUrl)
+        if (link.isEmpty()) return false
         ioExec.execute {
             try {
                 val msg = Proto.msg(
                     Proto.fieldBytes(90, Proto.msg(Proto.fieldString(1, link)))
                 )
                 sendFrame(out, msg)
-            } catch (_: Exception) {}
+                // If it's a generic intent URI, also send a market URI as fallback after 120ms
+                if (link.startsWith("intent:#Intent;package=")) {
+                    val rawPkg = appPackageOrUrl.trim()
+                    try { Thread.sleep(120L) } catch (_: Exception) {}
+                    val marketMsg = Proto.msg(
+                        Proto.fieldBytes(90, Proto.msg(Proto.fieldString(1, "market://launch?id=$rawPkg")))
+                    )
+                    sendFrame(out, marketMsg)
+                }
+            } catch (e: Exception) {
+                lastError = e.message ?: "Launch failed"
+            }
         }
         return true
     }
