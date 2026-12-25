@@ -110,11 +110,13 @@ jobs:
           fi
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1)
           if [ -n "$AAPT2" ]; then
-            "$AAPT2" dump badging "$APK_PATH" | head -n 1
+            BADGING=$("$AAPT2" dump badging "$APK_PATH")
+            printf '%s\n' "$BADGING" | sed -n '1p'
           fi
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1 || true)
           if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --print-certs "$APK_PATH" | grep -E "Signer #1 certificate (DN|SHA-256)"
+            CERTS=$("$APKSIGNER" verify --print-certs "$APK_PATH")
+            printf '%s\n' "$CERTS" | grep -E "DN|SHA-256" || printf '%s\n' "$CERTS"
           fi
 
       # Rotate builds ONLY inside TARGET_FOLDER and push all existing folders + keystore cleanly.
