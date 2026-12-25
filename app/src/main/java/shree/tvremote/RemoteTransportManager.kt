@@ -216,6 +216,27 @@ object RemoteTransportManager {
         ctx.sendBroadcast(makeIntent(LEGACY_ACTION_REMOTE_KEY))
     }
 
+    fun sendBroadcastCursor(
+        ctx: Context,
+        targetPkg: String,
+        dx: Int,
+        dy: Int,
+        click: Boolean
+    ) {
+        val makeIntent = { action: String ->
+            Intent(action).apply {
+                if (targetPkg.isNotBlank() && targetPkg != RemotePrefs.TARGET_ALL) {
+                    setPackage(targetPkg)
+                }
+                putExtra(EXTRA_KEY_CODE, if (click) KeyEvent.KEYCODE_DPAD_CENTER else 0)
+                putExtra(EXTRA_ACTION_NAME, if (click) "CURSOR_CLICK" else "CURSOR_MOVE")
+                putExtra(EXTRA_TEXT_CHAR, "$dx,$dy")
+            }
+        }
+        ctx.sendBroadcast(makeIntent(ACTION_REMOTE_KEY))
+        ctx.sendBroadcast(makeIntent(LEGACY_ACTION_REMOTE_KEY))
+    }
+
     // --- Mode 2: Universal TV (Bluetooth HID) ---
     fun sendUniversalHidKey(keyCode: Int, longPress: Boolean = false) {
         BluetoothHidController.sendKeyEvent(keyCode, longPress)
@@ -322,6 +343,11 @@ object RemoteTransportManager {
     fun sendWifiLaunchApp(prefs: RemotePrefs, appPackage: String, label: String) {
         if (appPackage.isBlank()) return
         sendWifiRaw(prefs, "APP:${appPackage.trim()}\n")
+    }
+
+    fun sendWifiCursor(prefs: RemotePrefs, dx: Int, dy: Int, click: Boolean) {
+        val line = if (click) "MOUSE:CLICK\n" else "MOUSE:$dx:$dy\n"
+        sendWifiRaw(prefs, line)
     }
 
     fun sendWifiCommand(prefs: RemotePrefs, keyCode: Int, longPress: Boolean = false, textChar: String? = null) {
@@ -567,6 +593,29 @@ object TvRemoteBridge {
                             val pm = activity.packageManager
                             val launch = pm.getLeanbackLaunchIntentForPackage(pkg) ?: pm.getLaunchIntentForPackage(pkg)
                             if (launch != null) activity.startActivity(launch)
+                        }
+                    }
+                    return@forEachLine
+                }
+                if (line.startsWith("MOUSE:")) {
+                    val payload = line.removePrefix("MOUSE:").trim()
+                    activity.runOnUiThread {
+                        if (payload == "CLICK") {
+                            val now = SystemClock.uptimeMillis()
+                            activity.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER, 0, 0, -1, 0, 0))
+                            activity.dispatchKeyEvent(KeyEvent(now, now + 20, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER, 0, 0, -1, 0, 0))
+                        } else {
+                            val parts = payload.split(":")
+                            val dx = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                            val dy = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                            // Dispatch directional nudge if dx/dy exceeds threshold
+                            val code = when {
+                                abs(dx) > abs(dy) -> if (dx > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+                                else -> if (dy > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+                            }
+                            val now = SystemClock.uptimeMillis()
+                            activity.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, 0, -1, 0, 0))
+                            activity.dispatchKeyEvent(KeyEvent(now, now + 20, KeyEvent.ACTION_UP, code, 0, 0, -1, 0, 0))
                         }
                     }
                     return@forEachLine

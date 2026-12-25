@@ -9,6 +9,7 @@ class RemotePrefs(private val ctx: Context) {
         private const val PREF_NAME = "tv_remote_sim_prefs"
         const val MODE_DPAD = "dpad"
         const val MODE_GESTURE = "gesture"
+        const val MODE_CURSOR = "cursor"
 
         // Clean 3-mode architecture
         const val ENGINE_BROADCAST = "broadcast"      // Mode 1: Mobile Test (Local Broadcast)

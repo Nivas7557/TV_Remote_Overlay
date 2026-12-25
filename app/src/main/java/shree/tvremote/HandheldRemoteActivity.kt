@@ -51,13 +51,14 @@ class HandheldRemoteActivity : Activity() {
     private var dpadSlot: FrameLayout? = null
     private var dpadView: CircularDpadView? = null
     private var swipePadView: SwipeTrackpadView? = null
+    private var cursorPadView: CursorTouchpadView? = null
     private var rockerRow: LinearLayout? = null
     private var shortcutsRow: LinearLayout? = null
     private lateinit var keyboardToggleBtn: TextView
     private lateinit var keyboardDrawer: LinearLayout
 
     private var showQwerty = false
-    private var isGestureMode = false
+    private var currentMode = RemotePrefs.MODE_DPAD
     private var isLandscape = false
     private var kbTargetH = 0
     private var kbTargetW = 0
@@ -74,7 +75,7 @@ class HandheldRemoteActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = RemotePrefs(this)
-        isGestureMode = prefs.overlayMode == RemotePrefs.MODE_GESTURE
+        currentMode = prefs.overlayMode
         isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         buildUi()
     }
@@ -179,7 +180,11 @@ class HandheldRemoteActivity : Activity() {
         }
 
         modeToggleChip = TextView(this).apply {
-            text = if (isGestureMode) "Swipe" else "Pad"
+            text = when (currentMode) {
+                RemotePrefs.MODE_GESTURE -> "〰 Swipe"
+                RemotePrefs.MODE_CURSOR -> "🖱 Cursor"
+                else -> "🎯 Pad"
+            }
             applyFixedDp(this, 11f)
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -191,7 +196,14 @@ class HandheldRemoteActivity : Activity() {
                 strokeCol = Color.argb(175, Color.red(accent), Color.green(accent), Color.blue(accent)),
                 cornerDp = 10f
             )
-            setOnClickListener { togglePadMode() }
+            setOnClickListener {
+                val nextMode = when (currentMode) {
+                    RemotePrefs.MODE_DPAD -> RemotePrefs.MODE_GESTURE
+                    RemotePrefs.MODE_GESTURE -> RemotePrefs.MODE_CURSOR
+                    else -> RemotePrefs.MODE_DPAD
+                }
+                switchPadMode(nextMode)
+            }
         }
         attachPressBounce(modeToggleChip)
 
@@ -223,8 +235,7 @@ class HandheldRemoteActivity : Activity() {
         header.addView(titleTv)
         header.addView(modeBadgeTv, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
         header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        header.addView(layoutChip, LinearLayout.LayoutParams(-2, dp(32)).apply { rightMargin = dp(6) })
-        header.addView(modeToggleChip, LinearLayout.LayoutParams(-2, dp(32)))
+        header.addView(layoutChip, LinearLayout.LayoutParams(-2, dp(32)))
         root.addView(header, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
 
         // 2. Compact Status Strip
@@ -365,7 +376,54 @@ class HandheldRemoteActivity : Activity() {
                     if (idx < visibleTop.lastIndex) rightMargin = dp(8)
                 })
             }
-            bodyShell.addView(topBtnRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (isLandscape) 5 else 7) })
+            bodyShell.addView(topBtnRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (isLandscape) 5 else 6) })
+        }
+
+        fun addModeToggleBarSection() {
+            val modeBar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(3), dp(4), dp(3))
+                background = GradientDrawable().apply {
+                    setColor(Color.argb(165, 18, 24, 48))
+                    cornerRadius = dpF(12f)
+                    setStroke(dp(1), Color.argb(110, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                }
+            }
+
+            fun makeModeTab(title: String, mode: String): TextView {
+                val active = currentMode == mode
+                return TextView(this@HandheldRemoteActivity).apply {
+                    text = title
+                    applyFixedDp(this, if (isLandscape) 10f else 11f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(if (active) Color.WHITE else Color.rgb(165, 185, 215))
+                    gravity = Gravity.CENTER
+                    setPadding(dp(8), dp(5), dp(8), dp(5))
+                    background = if (active) {
+                        GradientDrawable(
+                            GradientDrawable.Orientation.TOP_BOTTOM,
+                            intArrayOf(brighten(accent, 0.75f), brighten(accent, 0.45f))
+                        ).apply {
+                            cornerRadius = dpF(9f)
+                            setStroke(dp(1), Color.argb(220, 255, 255, 255))
+                        }
+                    } else null
+                    setOnClickListener {
+                        if (prefs.hapticFeedback) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        switchPadMode(mode)
+                    }
+                }
+            }
+
+            val t1 = makeModeTab("🎯 Pad", RemotePrefs.MODE_DPAD)
+            val t2 = makeModeTab("〰 Swipe", RemotePrefs.MODE_GESTURE)
+            val t3 = makeModeTab("🖱 Cursor", RemotePrefs.MODE_CURSOR)
+
+            modeBar.addView(t1, LinearLayout.LayoutParams(0, -2, 1f))
+            modeBar.addView(t2, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(4); rightMargin = dp(4) })
+            modeBar.addView(t3, LinearLayout.LayoutParams(0, -2, 1f))
+            bodyShell.addView(modeBar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (isLandscape) 5 else 6) })
         }
 
         fun addShortcutsSection() {
@@ -398,10 +456,14 @@ class HandheldRemoteActivity : Activity() {
         }
 
         fun addDpadSection() {
-            val slot = object : FrameLayout(this) {
+            val slot = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            val padContainer = object : FrameLayout(this) {
                 override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
                     super.onSizeChanged(w, h, oldw, oldh)
-                    val size = min(w, h).coerceIn(dp(116), dp(248))
+                    val size = min(w, h).coerceIn(dp(110), dp(240))
                     if (size > 0) {
                         post {
                             (dpadView?.layoutParams as? LayoutParams)?.let { lp ->
@@ -418,17 +480,60 @@ class HandheldRemoteActivity : Activity() {
                                     swipePadView?.layoutParams = lp
                                 }
                             }
+                            (cursorPadView?.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                                if (lp.width != size || lp.height != size) {
+                                    lp.width = size
+                                    lp.height = size
+                                    cursorPadView?.layoutParams = lp
+                                }
+                            }
                         }
                     }
                 }
             }
-            val dpv = CircularDpadView().apply { visibility = if (isGestureMode) View.GONE else View.VISIBLE }
-            val spv = SwipeTrackpadView().apply { visibility = if (isGestureMode) View.VISIBLE else View.GONE }
-            slot.addView(dpv, FrameLayout.LayoutParams(dp(196), dp(196), Gravity.CENTER))
-            slot.addView(spv, FrameLayout.LayoutParams(dp(196), dp(196), Gravity.CENTER))
-            dpadSlot = slot
+            val dpv = CircularDpadView().apply { visibility = if (currentMode == RemotePrefs.MODE_DPAD) View.VISIBLE else View.GONE }
+            val spv = SwipeTrackpadView().apply { visibility = if (currentMode == RemotePrefs.MODE_GESTURE) View.VISIBLE else View.GONE }
+            val cpv = CursorTouchpadView(this@HandheldRemoteActivity,
+                onCursorMove = { dx, dy ->
+                    when (prefs.engineMode) {
+                        RemotePrefs.ENGINE_WIFI -> RemoteTransportManager.sendWifiCursor(prefs, dx.toInt(), dy.toInt(), false)
+                        RemotePrefs.ENGINE_UNIVERSAL_HID -> RemoteTransportManager.sendUniversalHidKey(KeyEvent.KEYCODE_DPAD_CENTER, false)
+                        else -> RemoteTransportManager.sendBroadcastCursor(this@HandheldRemoteActivity, prefs.targetPackage, dx.toInt(), dy.toInt(), false)
+                    }
+                },
+                onClick = {
+                    sendKey(null, KeyEvent.KEYCODE_DPAD_CENTER)
+                }
+            ).apply { visibility = if (currentMode == RemotePrefs.MODE_CURSOR) View.VISIBLE else View.GONE }
+
+            padContainer.addView(dpv, FrameLayout.LayoutParams(dp(180), dp(180), Gravity.CENTER))
+            padContainer.addView(spv, FrameLayout.LayoutParams(dp(180), dp(180), Gravity.CENTER))
+            padContainer.addView(cpv, FrameLayout.LayoutParams(dp(180), dp(180), Gravity.CENTER))
+
+            dpadSlot = padContainer
             dpadView = dpv
             swipePadView = spv
+            cursorPadView = cpv
+
+            slot.addView(padContainer, LinearLayout.LayoutParams(-1, 0, 1f))
+
+            if (currentMode == RemotePrefs.MODE_CURSOR) {
+                val clickRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(4), 0, 0)
+                }
+                val lClick = makePillButton("◀ L-Click", 10.5f, Color.rgb(44, 58, 106), Color.rgb(20, 28, 54), Color.argb(160, 125, 211, 252)) {
+                    sendKey(it, KeyEvent.KEYCODE_DPAD_CENTER)
+                }
+                val rClick = makePillButton("R-Click ▶", 10.5f, Color.rgb(64, 42, 96), Color.rgb(26, 20, 48), Color.argb(160, 196, 181, 253)) {
+                    sendKey(it, KeyEvent.KEYCODE_BACK)
+                }
+                clickRow.addView(lClick, LinearLayout.LayoutParams(0, dp(28), 1f).apply { rightMargin = dp(6) })
+                clickRow.addView(rClick, LinearLayout.LayoutParams(0, dp(28), 1f))
+                slot.addView(clickRow, LinearLayout.LayoutParams(-1, -2))
+            }
+
             bodyShell.addView(slot, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(8) })
         }
 
@@ -551,11 +656,17 @@ class HandheldRemoteActivity : Activity() {
             if (!layoutCfg.isSectionVisible(sec)) return@forEach
             when (sec) {
                 RemoteLayoutConfig.SEC_TOP_ACTIONS -> addTopActionsSection()
-                RemoteLayoutConfig.SEC_SHORTCUTS -> addShortcutsSection()
                 RemoteLayoutConfig.SEC_DPAD -> addDpadSection()
+                RemoteLayoutConfig.SEC_SHORTCUTS -> {
+                    addModeToggleBarSection()
+                    addShortcutsSection()
+                }
                 RemoteLayoutConfig.SEC_NAV_ROW -> addNavSection()
                 RemoteLayoutConfig.SEC_MEDIA_ROW -> addMediaSection()
             }
+        }
+        if (RemoteLayoutConfig.SEC_SHORTCUTS !in layoutCfg.sectionOrder || !layoutCfg.isSectionVisible(RemoteLayoutConfig.SEC_SHORTCUTS)) {
+            addModeToggleBarSection()
         }
         if (!hasVisibleDpad) {
             bodyShell.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f))
@@ -828,27 +939,13 @@ class HandheldRemoteActivity : Activity() {
         row.addView(addEditBtn, LinearLayout.LayoutParams(dp(if (isLandscape) 28 else 34), -1))
     }
 
-    private fun togglePadMode() {
-        isGestureMode = !isGestureMode
-        prefs.overlayMode = if (isGestureMode) RemotePrefs.MODE_GESTURE else RemotePrefs.MODE_DPAD
-        modeToggleChip.text = if (isGestureMode) "Swipe" else "Pad"
-        val showV = (if (isGestureMode) swipePadView else dpadView) ?: return
-        val hideV = (if (isGestureMode) dpadView else swipePadView) ?: return
-        hideV.animate().cancel()
-        showV.animate().cancel()
-        hideV.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(120L).withEndAction {
-            hideV.visibility = View.GONE
-        }.start()
-        showV.apply {
-            alpha = 0f
-            scaleX = 0.90f
-            scaleY = 0.90f
-            visibility = View.VISIBLE
-            animate().alpha(1f).scaleX(1f).scaleY(1f)
-                .setDuration(200L)
-                .setInterpolator(OvershootInterpolator(1.1f))
-                .start()
-        }
+    private fun switchPadMode(newMode: String) {
+        currentMode = newMode
+        prefs.overlayMode = newMode
+        kbAnimator?.cancel()
+        showQwerty = false
+        buildUi()
+        updateStatusBanner()
     }
 
     private fun makeVerticalRocker(
@@ -1523,8 +1620,8 @@ class HandheldRemoteActivity : Activity() {
     )
 
     // ==================== TRANSPORT HELPERS ====================
-    private fun sendKey(view: View, keyCode: Int, longPress: Boolean = false) {
-        if (prefs.hapticFeedback) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    private fun sendKey(view: View?, keyCode: Int, longPress: Boolean = false) {
+        if (prefs.hapticFeedback) view?.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         when (prefs.engineMode) {
             RemotePrefs.ENGINE_UNIVERSAL_HID -> RemoteTransportManager.sendUniversalHidKey(keyCode, longPress)
             RemotePrefs.ENGINE_WIFI -> RemoteTransportManager.sendWifiCommand(prefs, keyCode, longPress)
@@ -1556,3 +1653,93 @@ class HandheldRemoteActivity : Activity() {
         }
     }
 }
+
+class CursorTouchpadView(
+    context: android.content.Context,
+    private val onCursorMove: (Float, Float) -> Unit,
+    private val onClick: () -> Unit
+) : View(context) {
+    private var lastX = 0f
+    private var lastY = 0f
+    private var isDragging = false
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private var downX = 0f
+    private var downY = 0f
+
+    init {
+        isClickable = true
+        isFocusable = true
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                lastX = event.x
+                lastY = event.y
+                downX = event.x
+                downY = event.y
+                isDragging = false
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = event.x - lastX
+                val dy = event.y - lastY
+                lastX = event.x
+                lastY = event.y
+                if (hypot(event.x - downX, event.y - downY) > touchSlop) {
+                    isDragging = true
+                }
+                if (dx != 0f || dy != 0f) {
+                    onCursorMove(dx * 1.5f, dy * 1.5f)
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!isDragging || hypot(event.x - downX, event.y - downY) < touchSlop * 1.5f) {
+                    onClick()
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                isDragging = false
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            shader = LinearGradient(0f, 0f, w, h,
+                intArrayOf(Color.argb(45, 0, 229, 255), Color.argb(20, 167, 139, 250)),
+                null, Shader.TileMode.CLAMP
+            )
+        }
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = resources.displayMetrics.density * 1.5f
+            shader = LinearGradient(0f, 0f, w, h,
+                intArrayOf(Color.argb(180, 0, 229, 255), Color.argb(120, 167, 139, 250)),
+                null, Shader.TileMode.CLAMP
+            )
+        }
+        val r = resources.displayMetrics.density * 20f
+        canvas.drawRoundRect(0f, 0f, w, h, r, r, paint)
+        canvas.drawRoundRect(0f, 0f, w, h, r, r, strokePaint)
+
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(150, 255, 255, 255)
+            textSize = resources.displayMetrics.density * 11f
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        canvas.drawText("🖱 AIR MOUSE / CURSOR PAD", w / 2f, h / 2f + 4f, textPaint)
+    }
+}
+
