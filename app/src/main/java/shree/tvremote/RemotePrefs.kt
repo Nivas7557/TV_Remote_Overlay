@@ -1,4 +1,4 @@
-package shree.remote.sim
+package shree.tvremote
 
 import android.content.Context
 import android.content.Intent
@@ -18,8 +18,8 @@ class RemotePrefs(private val ctx: Context) {
         const val TARGET_ALL = "*"
         const val DEFAULT_WIFI_PORT = 7079
 
-        const val ACTION_STATE_CHANGED = "shree.remote.sim.ACTION_STATE_CHANGED"
-        const val ACTION_OPACITY_CHANGED = "shree.remote.sim.ACTION_OPACITY_CHANGED"
+        const val ACTION_STATE_CHANGED = "shree.tvremote.ACTION_STATE_CHANGED"
+        const val ACTION_OPACITY_CHANGED = "shree.tvremote.ACTION_OPACITY_CHANGED"
     }
 
     private val prefs = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)

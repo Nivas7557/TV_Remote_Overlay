@@ -1,4 +1,4 @@
-package shree.remote.sim
+package shree.tvremote
 
 import android.content.Context
 import android.content.Intent
@@ -16,7 +16,8 @@ import java.util.concurrent.Executors
 
 object RemoteTransportManager {
 
-    const val ACTION_REMOTE_KEY = "shree.remote.sim.ACTION_REMOTE_KEY"
+    const val ACTION_REMOTE_KEY = "shree.tvremote.ACTION_REMOTE_KEY"
+    const val LEGACY_ACTION_REMOTE_KEY = "shree.remote.sim.ACTION_REMOTE_KEY"
     const val EXTRA_KEY_CODE = "key_code"
     const val EXTRA_ACTION_NAME = "remote_action"
     const val EXTRA_LONG_PRESS = "long_press"
@@ -154,18 +155,21 @@ object RemoteTransportManager {
         longPress: Boolean = false,
         textChar: String? = null
     ) {
-        val intent = Intent(ACTION_REMOTE_KEY).apply {
-            if (targetPkg.isNotBlank() && targetPkg != RemotePrefs.TARGET_ALL) {
-                setPackage(targetPkg)
-            }
-            putExtra(EXTRA_KEY_CODE, keyCode)
-            putExtra(EXTRA_ACTION_NAME, actionName)
-            putExtra(EXTRA_LONG_PRESS, longPress)
-            if (textChar != null) {
-                putExtra(EXTRA_TEXT_CHAR, textChar)
+        val makeIntent = { action: String ->
+            Intent(action).apply {
+                if (targetPkg.isNotBlank() && targetPkg != RemotePrefs.TARGET_ALL) {
+                    setPackage(targetPkg)
+                }
+                putExtra(EXTRA_KEY_CODE, keyCode)
+                putExtra(EXTRA_ACTION_NAME, actionName)
+                putExtra(EXTRA_LONG_PRESS, longPress)
+                if (textChar != null) {
+                    putExtra(EXTRA_TEXT_CHAR, textChar)
+                }
             }
         }
-        ctx.sendBroadcast(intent)
+        ctx.sendBroadcast(makeIntent(ACTION_REMOTE_KEY))
+        ctx.sendBroadcast(makeIntent(LEGACY_ACTION_REMOTE_KEY))
     }
 
     // --- Mode 2: Universal TV (Bluetooth HID) ---
@@ -370,7 +374,8 @@ data class PairingInfo(
 )
 
 object TvRemoteBridge {
-    private const val ACTION_REMOTE = "shree.remote.sim.ACTION_REMOTE_KEY"
+    private const val ACTION_REMOTE = "shree.tvremote.ACTION_REMOTE_KEY"
+    private const val LEGACY_ACTION_REMOTE = "shree.remote.sim.ACTION_REMOTE_KEY"
     private var receiver: BroadcastReceiver? = null
     private var focusListener: ViewTreeObserver.OnGlobalFocusChangeListener? = null
     @Volatile private var running = false
@@ -398,7 +403,9 @@ object TvRemoteBridge {
             }
         }
         receiver = rec
-        val filter = IntentFilter(ACTION_REMOTE)
+        val filter = IntentFilter(ACTION_REMOTE).apply {
+            addAction(LEGACY_ACTION_REMOTE)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             activity.registerReceiver(rec, filter, Context.RECEIVER_EXPORTED)
         } else {

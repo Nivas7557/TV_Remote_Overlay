@@ -14,11 +14,11 @@ def verPatch = runNumber % 10
 def autoVersionName = "${verMajor}.${verMinor}.${verPatch}"
 
 android {
-    namespace 'shree.remote.sim'
+    namespace 'shree.tvremote'
     compileSdk 34
 
     defaultConfig {
-        applicationId "shree.remote.sim"
+        applicationId "shree.tvremote"
         minSdk 24
         targetSdk 34
         versionCode runNumber

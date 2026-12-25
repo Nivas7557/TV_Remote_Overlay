@@ -1,4 +1,4 @@
-package shree.remote.sim
+package shree.tvremote
 
 import android.app.Activity
 import android.content.BroadcastReceiver
@@ -170,7 +170,9 @@ class TvTestActivity : Activity() {
             }
         }
         bridgeReceiver = rec
-        val filter = IntentFilter(RemoteTransportManager.ACTION_REMOTE_KEY)
+        val filter = IntentFilter(RemoteTransportManager.ACTION_REMOTE_KEY).apply {
+            addAction(RemoteTransportManager.LEGACY_ACTION_REMOTE_KEY)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(rec, filter, Context.RECEIVER_EXPORTED)
         } else {

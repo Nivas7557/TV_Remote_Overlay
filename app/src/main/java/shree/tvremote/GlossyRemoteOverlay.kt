@@ -1,4 +1,4 @@
-package shree.remote.sim
+package shree.tvremote
 
 import android.content.Context
 import android.content.res.Configuration

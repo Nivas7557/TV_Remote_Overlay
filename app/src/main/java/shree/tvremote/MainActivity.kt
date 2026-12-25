@@ -1,4 +1,4 @@
-package shree.remote.sim
+package shree.tvremote
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -136,7 +136,7 @@ class MainActivity : Activity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "TV Remote Simulator"
+            text = "Universal TV Remote"
             textSize = 22f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)

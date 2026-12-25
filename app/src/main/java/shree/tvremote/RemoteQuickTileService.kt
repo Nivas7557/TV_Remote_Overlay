@@ -1,7 +1,7 @@
 // Important instructions:
 // - Provide a native Android Quick Settings Tile in the notification shade to toggle the simulator ON or OFF anytime.
 
-package shree.remote.sim
+package shree.tvremote
 
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService

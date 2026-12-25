@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🎮 TV Remote Simulator
+# 🎮 Universal TV Remote
 
 ### **Floating Mobile TV Test Remote • Universal Bluetooth HID TV Remote • Wi-Fi TV Bridge**
 
@@ -215,7 +215,7 @@ Matches `app/src/main/AndroidManifest.xml` (least-privilege setup):
 > **Note:** `app/build.gradle` intentionally keeps `dependencies {}` empty and `android.useAndroidX=false` so the simulator stays ultra-lightweight and fast to install.
 
 ```text
-app/src/main/java/shree/remote/sim/
+app/src/main/java/shree/tvremote/
 ├── MainActivity.kt               # Clean 3-tab UI + Live Device Bar + Settings cards
 ├── HandheldRemoteActivity.kt     # Full-screen remote (D-Pad, Vol−/Mute/Vol+, Power, QWERTY)
 ├── GlossyRemoteOverlay.kt        # Floating overlay (Drag, Resize ◢, D-Pad/Swipe, Split QWERTY)

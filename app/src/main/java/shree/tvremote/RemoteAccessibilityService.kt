@@ -1,4 +1,4 @@
-package shree.remote.sim
+package shree.tvremote
 
 import android.accessibilityservice.AccessibilityService
 import android.app.Notification
@@ -22,7 +22,7 @@ class RemoteAccessibilityService : AccessibilityService() {
     companion object {
         private const val CHANNEL_ID = "tv_remote_sim_channel"
         private const val NOTIF_ID = 7071
-        private const val ACTION_TOGGLE_FROM_NOTIF = "shree.remote.sim.ACTION_TOGGLE_FROM_NOTIF"
+        private const val ACTION_TOGGLE_FROM_NOTIF = "shree.tvremote.ACTION_TOGGLE_FROM_NOTIF"
     }
 
     private lateinit var prefs: RemotePrefs

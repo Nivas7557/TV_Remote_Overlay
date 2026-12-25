@@ -15,5 +15,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "TV_Remote_Overlay"
+rootProject.name = "Universal TV Remote"
 include ':app'
